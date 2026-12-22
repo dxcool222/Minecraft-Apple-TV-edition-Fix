@@ -1,30 +1,61 @@
-# Minecraft tvOS Storage Fix
+# Minecraft Apple TV Edition Fix (v2)
 
-`MinecraftStorageFix` is a restoration and compatibility framework for **Minecraft Apple TV Edition (tvOS 1.1.5)**. It is built as `MinecraftStorageFix.framework`, injected into a decrypted `minecraftappletv` IPA/TIPA via an `LC_LOAD_DYLIB` load command, paired with two targeted ARM64 binary patches, and repacked into an installable archive.
+This repository is the **v2** branch of **Minecraft Apple TV Edition Fix**, a restoration and compatibility tweak for **Minecraft Apple TV Edition (tvOS 1.1.5)**. It builds `MinecraftStorageFix.framework`, injects it into a decrypted `minecraftappletv` IPA/TIPA, applies two targeted ARM64 binary patches, and repacks the app for installation on Apple TV.
 
-Both **non-jailbroken sideload** and **TrollStore** builds are produced from the same codebase and build script, controlled by the `sideload` (default) and `trollstore` (`MCFIX_TROLLSTORE=1`) variants.
+For the original release, see the [main branch](https://github.com/dxcool222/Minecraft-Apple-TV-edition-Fix/tree/main).
 
-No setup is required inside the game. Once `MinecraftStorageFix.framework` loads (`+[MinecraftStorageFix load]`), it installs its storage, persistence, keyboard, Xbox/keychain, StoreKit, and (on sideload) iCloud/CloudKit hooks automatically, and starts the built-in plain FTP server on port `2121`.
-
-> **Legal notice:** This repository does not include Minecraft IPAs or copyrighted game assets. You must provide your own legally obtained decrypted Minecraft tvOS 1.1.5 IPA/TIPA.
+> **Legal notice:** This repository does not include Minecraft IPAs or copyrighted game assets. You must supply your own legally obtained decrypted Minecraft tvOS 1.1.5 IPA or TIPA.
 
 ---
 
-## Supported Target
+## Overview: What V2 Fixes
+
+Legacy Minecraft tvOS 1.1.5 was built expecting App Store iCloud, CloudKit, keychain, and older tvOS UIKit behavior. When run today—especially when sideloaded or installed on newer tvOS releases—worlds can fail to persist, sync calls can crash or wipe saves, the system keyboard refuses input, and there is no built-in way to back up worlds.
+
+No in-game setup is required. Once loaded (`+[MinecraftStorageFix load]`), `MinecraftStorageFix.framework` activates its fixes automatically:
+
+- **Native tvOS keyboard (`KeyboardFix`):** Restores text entry and remote/controller navigation in the system keyboard (world names, seeds, chat, etc.) and restores gameplay controls cleanly after dismissing it.
+- **World persistence (`MCFIXPersistentRoot`, `MCFIXDeleteGuard`):** Stores worlds in a persistent location that survives tvOS clearing `tmp/`, links `NSTemporaryDirectory()/Temp/games` into that store, migrates older world copies when `level.dat` is newer, and blocks unintended deletion/wipe paths while still allowing real user deletes from the Play/Edit World UI.
+- **Virtual file system / path redirection (`PathRedirect`, `PosixHooks`, `NSFileManagerSwizzle`):** Intercepts both C/POSIX file calls (`fishhook`) and Objective-C `NSFileManager`/`NSData` calls so game storage works reliably inside the app sandbox.
+- **iCloud and CloudKit compatibility (`FakeCKContainer`, `CompletionShims`, `VtablePatches`):** On sideload builds, replaces unavailable iCloud/CloudKit APIs and C++ gates with safe local shims so the game launches and saves locally without crashing or prompting for iCloud. On TrollStore builds, keeps native iCloud/CloudKit active and wraps `iCloudFS` sync/fetch/removeDir calls with wipe guards to protect local worlds.
+- **World and achievement icons (`WorldIcon`, `AchievementIcons`):** Canonicalizes `world_icon.jpeg` reads to one VFS file with mirror-back on save so thumbnails stay consistent, and seeds/syncs bundled achievement UI chrome assets into `tmp/minecraftpe/AchievementIcons`.
+- **Built-in plain FTP server (`MCFIXFTPServer`):** Exposes the persistent `GameData/vfs` folder over your local network on port `2121` so you can back up worlds, transfer files, and inspect diagnostic logs with a client like FileZilla.
+
+It also includes Xbox Live / keychain / StoreKit / push-notification compatibility shims and 1.1.5 ownership/padlock UI patches.
+
+---
+
+## Compatibility
+
+### Target Application
 
 | Field | Value |
 | --- | --- |
-| Game version | Minecraft tvOS **1.1.5** |
+| Game version | Minecraft Apple TV Edition (tvOS) **1.1.5** |
 | App bundle | `Payload/minecraftappletv.app` |
 | Main executable | `minecraftappletv` (thin 64-bit ARM64 Mach-O) |
-| Framework deployment target | tvOS **15.0** (`SDKROOT = appletvos`, built with Xcode `appletvos` SDK) |
 | Build variants | `sideload` (default) and `trollstore` (`MCFIX_TROLLSTORE=1`) |
+
+Other Minecraft versions are not supported. `scripts/patch_game_binary.py` verifies exact original 1.1.5 prologue bytes and stops if the binary does not match.
+
+### Minimum Deployment Target vs. Verified OS Compatibility
+
+| Scope | Version | Notes |
+| --- | --- | --- |
+| **Minimum deployment target (build setting)** | **tvOS 15.0** | Configured via `TVOS_DEPLOYMENT_TARGET = 15.0` and `SDKROOT = appletvos` in `MinecraftStorageFix.xcodeproj/project.pbxproj`. This only controls compilation compatibility—it does **not** guarantee runtime verification on tvOS 15.0. |
+| **Verified root-cause / runtime analysis in source** | **tvOS 16.5** | `KeyboardFix.h` / `KeyboardFix.m` explicitly document hardware telemetry and IDA Pro 9.3 root-cause verification on **tvOS 16.5**. |
+| **Other tvOS versions & Apple TV hardware models** | **Not documented as verified** | This repository does not record verified test results for specific Apple TV hardware models or tvOS versions other than tvOS 16.5 (for `KeyboardFix`). |
 
 ---
 
-## Build Variants: Non-Jailbroken (Sideload) vs. TrollStore
+## TrollStore vs. Non-Jailbroken (Sideload) Builds
 
-The build script compiles the framework with or without `MCFIX_TROLLSTORE=1` and handles signing/entitlements differently for each variant:
+In simple terms, pick the build that matches how you install apps on your Apple TV:
+
+- **Non-jailbroken / Sideload (`sideload`, default):** Use this if you install the `.ipa` with a normal signing/sideloading tool (without TrollStore). Because sideloaded copies do not have Apple's original App Store iCloud or keychain entitlements, this build stores worlds locally inside `Library/Caches`, replaces iCloud/CloudKit with safe offline stand-ins, fixes keychain errors, and removes the unavailable iCloud entitlement checks.
+- **TrollStore (`trollstore`, `MCFIX_TROLLSTORE=1`):** Use this if your Apple TV has TrollStore. TrollStore preserves the original App Store entitlements from the input binary, so this build stores worlds in `Library/Application Support`, leaves native iCloud/CloudKit and keychain access groups intact, and wraps `iCloudFS` operations with sync-wipe guards so cloud sync cannot delete your local worlds.
+
+### Detailed Comparison
 
 | Behavior | Sideload (default, `MCFIX_TROLLSTORE=0`) | TrollStore (`MCFIX_TROLLSTORE=1`) |
 | --- | --- | --- |
@@ -42,13 +73,13 @@ The build script compiles the framework with or without `MCFIX_TROLLSTORE=1` and
 ## Requirements
 
 - **macOS**
-- **Full Xcode** installed at `/Applications/Xcode.app` (Command Line Tools alone are not enough)
+- **Full Xcode** installed at `/Applications/Xcode.app` (Command Line Tools alone are not sufficient)
 - **Apple TV (`appletvos`) SDK** installed in Xcode — verify with:
   ```bash
   xcodebuild -showsdks
   ```
 - **`python3`** (used by `patch_game_binary.py`, `inject_dylib.py`, and final archive verification)
-- **`ldid`** on your `PATH` (e.g. `brew install ldid`) — verify with:
+- **`ldid`** on your `PATH` (e.g., `brew install ldid`) — verify with:
   ```bash
   which ldid
   ```
@@ -56,21 +87,21 @@ The build script compiles the framework with or without `MCFIX_TROLLSTORE=1` and
 - **`otool`** and **`lipo`** (bundled with Xcode)
 - Your own **decrypted Minecraft tvOS 1.1.5 IPA or TIPA**
 
-`optool` is **not** required. This repo includes its own Python Mach-O load-command injector (`scripts/inject_dylib.py`).
+`optool` is **not** required. This repository includes its own Python Mach-O load-command injector (`scripts/inject_dylib.py`).
 
 > **Note on `project.pbxproj`:** The Xcode project contains `DEVELOPMENT_TEAM = FYWQN9JD52` and `PRODUCT_BUNDLE_IDENTIFIER = com.tylinux.MinecraftStorageFix`, but `scripts/build_and_inject_ipa.sh` builds with `CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=NO` and signs the packaged binaries with `ldid`, so you do not need an Apple Developer team configured to compile.
 
 ---
 
-## How to Compile
+## Build Instructions
 
-All builds go through `scripts/build_and_inject_ipa.sh`. Run commands from the repository root.
+All builds use `scripts/build_and_inject_ipa.sh` from the repository root.
 
-> **Important:** The script redirects all build output to `build_inject.log` in the repository root. Terminal will produce no output while building and will exit `0` on success (or non-zero on error). Check `build_inject.log` for progress and results.
+> **Important:** The script redirects all build output to `build_inject.log` in the repository root. Terminal prints nothing while building and exits `0` on success (or non-zero on error). To watch progress, run `tail -f build_inject.log` in a second terminal.
 
-### 1. Non-Jailbroken / Sideload Version (`.ipa`)
+### Non-Jailbroken / Sideload Build (`.ipa`)
 
-Default (expects `Minecraft_1.1.5_decrypted.ipa` in the repo root, outputs `Minecraft_1.1.5_MCStorageFix.ipa`):
+Default (expects `Minecraft_1.1.5_decrypted.ipa` in the repo root, writes `Minecraft_1.1.5_MCStorageFix.ipa`):
 
 ```bash
 ./scripts/build_and_inject_ipa.sh
@@ -84,7 +115,7 @@ Custom input and/or output path (relative to repo root or absolute):
 
 If you pass only an input path whose filename is not `Minecraft_1.1.5_decrypted.ipa`, the output defaults to `<basename>_MCStorageFix.ipa`.
 
-### 2. TrollStore Version (`.tipa` / `.ipa`)
+### TrollStore Build (`.tipa` / `.ipa`)
 
 Pass `--trollstore` as the **third** argument (both input and output paths must be supplied):
 
@@ -98,13 +129,13 @@ Or set `MCFIX_VARIANT=trollstore` (works with 0, 1, or 2 arguments):
 MCFIX_VARIANT=trollstore ./scripts/build_and_inject_ipa.sh "Minecraft_1.1.5_decrypted.ipa" "Minecraft_1.1.5_MCStorageFix_TrollStore.tipa"
 ```
 
-You can name the output `.tipa` or `.ipa`; the archive format is identical (`Payload/` at zip root).
+`.tipa` and `.ipa` outputs use the exact same zip layout (`Payload/` at the archive root).
 
-### 3. Finder Double-Click Wrapper
+### Finder Double-Click Wrapper
 
-`BUILD_NOW.command` sets `DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"` and forwards arguments directly to `scripts/build_and_inject_ipa.sh` (so with no arguments it builds the default sideload IPA).
+`BUILD_NOW.command` sets `DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"` and forwards arguments directly to `scripts/build_and_inject_ipa.sh` (with no arguments, it builds the default sideload IPA).
 
-### 4. Script Help
+### Script Help
 
 ```bash
 ./scripts/build_and_inject_ipa.sh --help
@@ -112,7 +143,28 @@ You can name the output `.tipa` or `.ipa`; the archive format is identical (`Pay
 
 ---
 
-## Build Pipeline (What `build_and_inject_ipa.sh` Does)
+## Using FTP to Back Up Worlds & Logs
+
+After launching the patched game at least once (so the VFS folder and FTP listener initialize), connect from a computer on the same local network:
+
+- **Host:** Your Apple TV's local IP address
+- **Port:** `2121` (passive data ports: `12000–12999`; supports `PASV`, `EPSV`, and `PORT`)
+- **Protocol / Encryption:** Plain FTP, **no TLS** (in FileZilla, select **Only use plain FTP**)
+- **Username:** Any non-empty username
+- **Password:** Any password (the current `MCFIXFTPServer.m` accepts any `USER` followed by any `PASS`)
+- **Root directory:** The resolved persistent `GameData/vfs` root (`Library/Caches/MinecraftStorageFix/GameData/vfs` on sideload, or `Library/Application Support/MinecraftStorageFix/GameData/vfs` on TrollStore)
+- **World folder inside FTP root:** `tmp/Temp/games/com.mojang/minecraftWorlds`
+- **Supported commands:** `USER`, `PASS`, `PASV`, `EPSV`, `PORT`, `LIST`, `NLST`, `RETR`, `STOR`, `DELE`, `RMD`, `MKD`/`XMKD`, `CWD`/`XCWD`, `CDUP`/`XCUP`, `PWD`, `RNFR`, `RNTO`, `SIZE`, `ABOR`, `NOOP`, `TYPE`, `STRU`, `MODE`, `SYST`, `FEAT`, `OPTS UTF8`, `HELP`, `QUIT`
+
+FTP worker threads set `MCFIXBypassHooksSet(YES)` so transfers access the VFS root directly without re-entering redirect hooks. Path resolution strictly enforces that all paths stay under the VFS root.
+
+> **Note:** An HTTP web server (`MCFIXWebServerManager.m`, `MCFIXWebServerWorldOps.m`, `Vendor/GCDWebServer`, `Vendor/minizip`, `MCFIXUnzip.m`) exists in the repository tree but is **excluded from compilation** in `MinecraftStorageFix.xcodeproj/project.pbxproj` (`membershipExceptions`). Only the FTP server is compiled and active.
+
+---
+
+## Technical Documentation & Reverse-Engineering Reference
+
+### Build Pipeline (`scripts/build_and_inject_ipa.sh`)
 
 1. **APFS staging & sidecar prevention:** Sets `COPYFILE_DISABLE=1` and stages DerivedData and the extracted IPA under `${TMPDIR:-/tmp}/mcfix-dd-${VARIANT}` and `${TMPDIR:-/tmp}/mcfix-ipa-${VARIANT}`. This prevents exFAT AppleDouble (`._*`) sidecars from being zipped into the `.app`, which causes TrollStore to install a blank-icon bundle that refuses to launch.
 2. **Compile framework (`xcodebuild`):** Cleans and builds `MinecraftStorageFix.framework` (`-scheme MinecraftStorageFix -configuration Release-appletvos -sdk appletvos`, `CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=NO`). When `VARIANT=trollstore`, passes `GCC_PREPROCESSOR_DEFINITIONS="$(inherited) MCFIX_TROLLSTORE=1"`.
@@ -126,10 +178,6 @@ You can name the output `.tipa` or `.ipa`; the archive format is identical (`Pay
 8. **Verify & repack:** Confirms the load command with `otool -L`, repacks `Payload/` with `COPYFILE_DISABLE=1 zip -qry -X`, and runs an inline Python check that fails if any junk files (`._*`, `.DS_Store`, `__MACOSX`, `.bak`, `_CodeSignature/`) are present, verifies required bundle entries exist (`Info.plist`, `Assets.car`, `minecraftappletv`, `Frameworks/MinecraftStorageFix.framework/MinecraftStorageFix`), and checks that `minecraftappletv` has executable mode bits.
 
 > **Note:** `entitlements.plist` in the repo root is not used by `scripts/build_and_inject_ipa.sh`. TrollStore builds preserve the entitlements extracted directly from the input binary; sideload builds are ad-hoc signed and re-signed by your sideloading tool during installation.
-
----
-
-## How It Works
 
 ### Startup Sequence (`+[MinecraftStorageFix load]`)
 
@@ -150,7 +198,7 @@ When the game launches and `dyld` loads `MinecraftStorageFix.framework`, `+[Mine
    - Late-bind timer (0.25s interval, up to 24 attempts) to hook `XBLServiceManager`, `XBLMSADeviceClient`, and (sideload only) `XBLKeychainStorage` once loaded.
 9. **Lifecycle observers & FTP server:** Tracks app resign/background/terminate transitions for persistence snapshots, and starts `MCFIXFTPServer` asynchronously on port `2121`.
 
-### Persistent Storage & World Deletion Protection
+### Persistent Storage, VFS & World Deletion Protection
 
 - **Persistent store (`MCFIXPersistentRoot.m`):**
   - Resolves a writable `MinecraftStorageFix/GameData/vfs` root (preferring `Library/Caches` on sideload because tvOS sideload sandboxes deny `Application Support`/`Documents` creation with `EPERM`, and preferring `Library/Application Support` on TrollStore).
@@ -164,34 +212,23 @@ When the game launches and `dyld` loads `MinecraftStorageFix.framework`, `+[Mine
   - Allows explicit user deletions triggered from the Play / Edit World UI (`sub_10032FCDC`, `sub_1003355DC` → `sub_10035DA34` → `WorldStorage::deleteLevel` → `iCloudFS+0x78`), scoped strictly to that single `<worldId>`, plus legitimate LevelDB/DBStorage maintenance and aborted imports with `import_lock`.
   - Blocks CloudKit sync/wipe/cloud-overwrite callers (`iCloudFS+0x20`, `+0x28`, `+0xB0`, etc.) and protects the live `Temp/games` symlink and `com.mojang` roots from accidental deletion or rename.
 
+### World & Achievement Icons
+
+- **World icons (`WorldIcon.m`):** Canonicalizes reads for `world_icon.jpeg` to a single VFS Temp file regardless of which root (`Library/games/...`, `tmp/Temp/games/...`, etc.) the engine probes. Writes land at the redirected path, and a save-rewrite window mirrors canonical bytes back out after close. Includes JPEG magic verification, dual-path snapshots, and delete/UI probe tracing.
+- **Achievement icons (`AchievementIcons.m`):** Performs a one-time copy of bundled achievement chrome PNGs into `$HOME/tmp/minecraftpe/AchievementIcons` so placeholder UI chrome renders offline, and provides bi-directional sync between the container path and the VFS mirror. Hashed (Xbox-issued) achievement PNGs are produced by Xbox Live at runtime.
+
 ### Native tvOS Keyboard Fix (`KeyboardFix.m`)
 
-Verified on tvOS 16.5, two bugs break text input in Minecraft tvOS 1.1.5:
+Verified on tvOS 16.5 (via IDA Pro 9.3 and hardware telemetry), two bugs break text input in Minecraft tvOS 1.1.5:
 
-1. `minecraftpeAppDelegateBase` never calls `makeKeyAndVisible` / `makeKeyWindow` on its `UIWindow`. On tvOS 16.5, `UIFocusSystem` stays disabled without a key window, so `UISystemInputViewController` renders visually but neither the keyboard nor its Done button can receive focus.
-2. `-[ShowKeyboardView initWithFrame:]` calls `[textField becomeFirstResponder]` while `window == nil`, arming deferred first-responder activation before `keyboardType` (e.g., `NumberPad` vs `Default`) and `startingText` are configured.
+1. `minecraftpeAppDelegateBase` never calls `makeKeyAndVisible` / `makeKeyWindow` on its `UIWindow`. On tvOS 16.5, `UIFocusSystem` stays disabled without a key window (`-[_UIFocusActiveSceneObserver_Classic isActive]` requires `[UIWindow _applicationKeyWindow]`), so `UISystemInputViewController` renders visually but neither the keyboard nor its Done button can receive focus.
+2. `-[ShowKeyboardView initWithFrame:]` calls `[textField becomeFirstResponder]` while `window == nil`, arming `_becomeFirstResponderWhenPossible` before `keyboardType` (e.g., `NumberPad` vs `Default`) and `startingText` are configured.
 
 `KeyboardFix.m` swizzles `minecraftpeAppDelegateBase`, `minecraftpeViewControllerBase`, `minecraftpeViewController`, `ShowKeyboardView`, `UITextField`, and `UISystemInputViewController` to:
 - Ensure the game window is key at launch, `viewDidAppear:`, `didBecomeActive`, keyboard show, and keyboard hide.
 - Suppress premature `becomeFirstResponder` calls while `window == nil` or during `insertSubview:` so `keyboardType` and `startingText` are set first.
 - Nudge `UIFocusSystem` onto `UISystemInputViewController` after presentation if focus did not land inside the keyboard.
 - Guard `Menu` presses while the keyboard is presented so `minecraftpeViewController` does not clear `controllerUserInteractionEnabled` prematurely, and cleanly restore `controllerUserInteractionEnabled = NO` on dismissal.
-
-### Built-In FTP Server (`MCFIXFTPServer.m`)
-
-The framework runs a plain FTP server (RFC 959 subset) inside the game process so you can inspect logs and back up or transfer worlds over your local network.
-
-- **Host:** Your Apple TV's local IP address
-- **Port:** `2121` (passive data ports: `12000–12999`; supports `PASV`, `EPSV`, and `PORT`)
-- **Protocol / Encryption:** Plain FTP, **no TLS** (in FileZilla, select **Only use plain FTP**)
-- **Username:** Any non-empty username
-- **Password:** Any password (the current `MCFIXFTPServer.m` accepts any `USER` followed by any `PASS`)
-- **Root directory:** The resolved persistent `GameData/vfs` root (`Library/Caches/MinecraftStorageFix/GameData/vfs` on sideload, or `Library/Application Support/MinecraftStorageFix/GameData/vfs` on TrollStore)
-- **Supported commands:** `USER`, `PASS`, `PASV`, `EPSV`, `PORT`, `LIST`, `NLST`, `RETR`, `STOR`, `DELE`, `RMD`, `MKD`/`XMKD`, `CWD`/`XCWD`, `CDUP`/`XCUP`, `PWD`, `RNFR`, `RNTO`, `SIZE`, `ABOR`, `NOOP`, `TYPE`, `STRU`, `MODE`, `SYST`, `FEAT`, `OPTS UTF8`, `HELP`, `QUIT`
-
-FTP worker threads set `MCFIXBypassHooksSet(YES)` so transfers access the VFS root directly without re-entering redirect hooks. Path resolution strictly enforces that all paths stay under the VFS root.
-
-> **Note:** An HTTP web server (`MCFIXWebServerManager.m`, `MCFIXWebServerWorldOps.m`, `Vendor/GCDWebServer`, `Vendor/minizip`, `MCFIXUnzip.m`) exists in the repository tree but is **excluded from compilation** in `MinecraftStorageFix.xcodeproj/project.pbxproj` (`membershipExceptions`). Only the FTP server is compiled and active.
 
 ---
 
@@ -255,6 +292,18 @@ Confirm full Xcode is installed at `/Applications/Xcode.app` and the tvOS SDK is
 
 ### Worlds do not appear over FTP
 Launch the game once after installing so `MinecraftStorageFix` initializes the persistent VFS root and starts the FTP listener. Then connect to your Apple TV's IP on port `2121` using **plain FTP (no TLS)** with any username and password. Worlds live under `tmp/Temp/games/com.mojang/minecraftWorlds` inside the VFS root.
+
+---
+
+## License & Third-Party Attribution
+
+Original source code in this repository is licensed under the **MIT License** — see [LICENSE](LICENSE) (`Copyright (c) 2026 dxcool222`). Anyone may freely use, modify, and redistribute it provided the copyright and license notice are retained.
+
+Vendored third-party components retain their original licenses and copyright notices:
+
+- **fishhook** (`MinecraftStorageFix/Modules/Vendor/fishhook.{h,c}`) — Copyright (c) 2013, Facebook, Inc. (BSD 3-Clause License).
+- **GCDWebServer** (`MinecraftStorageFix/Vendor/GCDWebServer/*`, excluded from build) — Copyright (c) 2012-2019, Pierre-Olivier Latour (BSD 3-Clause License).
+- **MiniZip** (`MinecraftStorageFix/Vendor/minizip/*`, excluded from build) — Copyright (C) 1998-2010 Gilles Vollant; Zip64 modifications Copyright (C) 2007-2008 Even Rouault and Copyright (C) 2009-2010 Mathias Svensson; `crypt.h` Copyright (C) 1998-2005 Gilles Vollant (zlib License).
 
 ---
 
