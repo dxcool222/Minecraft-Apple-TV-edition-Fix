@@ -235,14 +235,6 @@ void MCFIXWorldIconDeleteTrace(const char *op, const char *raw, const char *reso
     }
 }
 
-static void MCFIXWorldIconBeginSaveRewriteWindow(void) {
-    __atomic_store_n(&gMCFIXWorldIconSaveRewriteAllow, 1, __ATOMIC_RELAXED);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        __atomic_store_n(&gMCFIXWorldIconSaveRewriteAllow, 0, __ATOMIC_RELAXED);
-    });
-}
-
 /// Copy canonical vfs/tmp/Temp/.../world_icon.jpeg → NSHome tmp/Temp path (texture bind only).
 void MCFIXWorldIconMirrorCanonicalToHome(NSString *worldId) {
     if (worldId.length == 0) {
@@ -564,9 +556,6 @@ void MCFIXLogWorldIconFopenProbe(const char *path, const char *mode, FILE *resul
             if (result != NULL && wid.length) {
                 NSString *bindRaw = [NSString stringWithUTF8String:raw];
                 MCFIXWorldIconDualPathSnapshot("SAVE_WRITE", wid, bindRaw);
-                MCFIXWorldIconBeginSaveRewriteWindow();
-                gMCFIXWorldIconPendingFclose = result;
-                strlcpy(gMCFIXWorldIconPendingVfsPath, path, sizeof(gMCFIXWorldIconPendingVfsPath));
             }
         }
         return;

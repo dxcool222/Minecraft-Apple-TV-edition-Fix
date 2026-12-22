@@ -94,7 +94,7 @@ static int64_t mcfix_syncStatusBlockFilter(int64_t block) {
 void MCFIXInstallSyncEntryGuards(void) {
     BOOL upload         = MCFIXInstallInlineHook(&gSyncUploadEntryHook,             kSyncUploadFunc,                  (void *)mcfix_syncSystemNoOp);
     BOOL query          = MCFIXInstallInlineHook(&gSyncQueryEntryHook,              kSyncQueryFunc,                   (void *)mcfix_syncSystemNoOp);
-    BOOL wipe           = MCFIXInstallInlineHook(&gSyncWipeEntryHook,               kSyncWipeFunc,                    (void *)mcfix_syncSystemNoOp);
+    BOOL wipe           = MCFIXInstallInlineHook(&gSyncWipeEntryHook,               kSyncWipeFunc,                    (void *)mcfix_iCloudFSDeleteWorld);
     BOOL uploadDisp     = MCFIXInstallInlineHook(&gSyncUploadDispatchHook,          kSyncUploadDispatchFunc,          (void *)mcfix_syncSystemNoOp);
     BOOL queryDisp      = MCFIXInstallInlineHook(&gSyncQueryDispatchHook,           kSyncQueryDispatchFunc,           (void *)mcfix_syncSystemNoOp);
     BOOL wipeDisp       = MCFIXInstallInlineHook(&gSyncWipeDispatchHook,            kSyncWipeDispatchFunc,            (void *)mcfix_syncSystemNoOp);

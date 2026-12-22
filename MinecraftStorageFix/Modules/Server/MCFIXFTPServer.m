@@ -3,6 +3,7 @@
 #import "MCFIXBypass.h"
 #import "MCFIXGameDataVFS.h"
 #import "MCFIXLog.h"
+#import "../VFS/MCFIXDeleteGuard.h"
 
 #import <arpa/inet.h>
 #import <errno.h>
@@ -72,7 +73,20 @@ static BOOL MCFIXFTPSendAll(int fd, const void *bytes, size_t len) {
 #pragma mark - VFS path (same rules as HTTP browse)
 
 static NSString *MCFIXFTPVFSRootStd(void) {
-    return MCFIXGameDataVFSSandboxRootStd();
+    NSString *std = MCFIXGameDataVFSSandboxRootStd();
+    if (std.length > 0) {
+        return std;
+    }
+    NSString *fallback = [[NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Caches/MinecraftStorageFix/GameData/vfs"] stringByStandardizingPath];
+    BOOL prev = MCFIXBypassHooksActive();
+    MCFIXBypassHooksSet(YES);
+    [[NSFileManager defaultManager] createDirectoryAtPath:fallback
+                               withIntermediateDirectories:YES
+                                                attributes:nil
+                                                     error:nil];
+    MCFIXBypassHooksSet(prev);
+    return fallback ?: @"";
 }
 
 static BOOL MCFIXFTPIsUnderVFS(NSString *path, NSString *root) {
@@ -463,7 +477,7 @@ static void MCFIXFTPClientLoop(int ctrlFd) {
             }
 
             if ([cmd isEqualToString:@"FEAT"]) {
-                (void)MCFIXFTPSendStr(ctrlFd, @"211-Features:\r\n UTF8\r\n EPSV\r\n PASV\r\n211 End");
+                (void)MCFIXFTPSendStr(ctrlFd, @"211-Features:\r\n UTF8\r\n EPSV\r\n PASV\r\n SIZE\r\n211 End");
                 continue;
             }
 
@@ -575,12 +589,22 @@ static void MCFIXFTPClientLoop(int ctrlFd) {
             if ([cmd isEqualToString:@"LIST"] || [cmd isEqualToString:@"NLST"]) {
                 NSError *err = nil;
                 NSString *targetRel = cwdRel;
-                if (arg.length && ![arg isEqualToString:@"-a"] && ![arg isEqualToString:@"-l"]) {
-                    NSString *combined;
-                    if ([arg hasPrefix:@"/"]) {
-                        combined = [[arg substringFromIndex:1] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+                NSString *listArg = arg ?: @"";
+                if ([listArg hasPrefix:@"-"]) {
+                    NSRange spaceRange = [listArg rangeOfString:@" "];
+                    if (spaceRange.location == NSNotFound) {
+                        listArg = @"";
                     } else {
-                        combined = cwdRel.length ? [cwdRel stringByAppendingFormat:@"/%@", arg] : arg;
+                        listArg = [[listArg substringFromIndex:spaceRange.location + 1]
+                            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    }
+                }
+                if (listArg.length > 0) {
+                    NSString *combined;
+                    if ([listArg hasPrefix:@"/"]) {
+                        combined = [[listArg substringFromIndex:1] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+                    } else {
+                        combined = cwdRel.length ? [cwdRel stringByAppendingFormat:@"/%@", listArg] : listArg;
                     }
                     targetRel = combined;
                 }
@@ -923,10 +947,15 @@ static void MCFIXFTPRun(void) {
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     a.sin_port = htons(kMCFIXFTPControlPort);
     if (bind(lst, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(lst, 16) != 0) {
-        MCFIXLog(MCFIXLogCatError, @"FTP: bind/listen on port %u failed", (unsigned)kMCFIXFTPControlPort);
+        int e = errno;
+        MCFIXLog(MCFIXLogCatError, @"FTP: bind/listen on port %u failed errno=%d", (unsigned)kMCFIXFTPControlPort, e);
+        MCFIXDiagLogPersistence("BOOT", "ftp_server", "0.0.0.0:2121",
+                                MCFIXFTPVFSRootStd().UTF8String, "ERR", "bind_listen_failed", -1, e);
         close(lst);
         return;
     }
+    MCFIXDiagLogPersistence("BOOT", "ftp_server", "0.0.0.0:2121",
+                            MCFIXFTPVFSRootStd().UTF8String, "OK", "listening", 0, 0);
     MCFIXLogOnce(MCFIXLogCatBoot, @"ftp_listen",
                  @"FTP listening on :%u — GameData VFS root (plain FTP; FileZilla: no encryption)",
           (unsigned)kMCFIXFTPControlPort);

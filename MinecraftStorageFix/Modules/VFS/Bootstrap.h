@@ -4,7 +4,7 @@
 
 // VFS sandbox bootstrap.
 //
-// Sets up the redirect tree under Library/Caches/MinecraftStorageFix/, seeds
+// Sets up the redirect tree under Library/Application Support/MinecraftStorageFix/, seeds
 // engine config files into it, migrates legacy save state from previous
 // install paths, and primes the achievement / world-icon trace logs.
 //

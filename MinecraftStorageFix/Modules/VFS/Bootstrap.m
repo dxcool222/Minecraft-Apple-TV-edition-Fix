@@ -9,51 +9,28 @@
 #import "../Internal/MCFIXState.h"
 #import "../Xbox/XBLIdentityCapture.h"
 #import "MCFIXBypass.h"
+#import "MCFIXDeleteGuard.h"
 #import "MCFIXGameDataVFS.h"
 #import "MCFIXLog.h"
+#import "MCFIXPersistentRoot.h"
 #import "MCFIXPosixOrigs.h"
 #import "WorldIcon.h"
 
+#ifndef MCFIX_TROLLSTORE
+#define MCFIX_TROLLSTORE 0
+#endif
+
+#import <errno.h>
 #import <os/lock.h>
 #import <stdatomic.h>
 #import <stdio.h>
 #import <sys/stat.h>
+#import <unistd.h>
 
 NSString *MCFIXGameDataVFSSandboxRoot(void) {
-    static NSString *root;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        // NSCachesDirectory only — do NOT use NSApplicationSupportDirectory here.
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *u = [fm URLForDirectory:NSCachesDirectory
-                            inDomain:NSUserDomainMask
-                   appropriateForURL:nil
-                              create:YES
-                               error:nil];
-        NSString *caches = u.path;
-        if (caches.length == 0) {
-            caches = [NSSearchPathForDirectoriesInDomains(
-                NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-        }
-        if (caches.length == 0) {
-            caches = [[[NSHomeDirectory() stringByStandardizingPath]
-                stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Caches"];
-        }
-        root = [[[[caches stringByAppendingPathComponent:@"MinecraftStorageFix"]
-            stringByAppendingPathComponent:@"GameData"] stringByAppendingPathComponent:@"vfs"]
-            stringByStandardizingPath];
-        const char *gr = root.fileSystemRepresentation;
-        if (gr) {
-            int mk = mcfix_orig_mkdir_p(gr, (mode_t)0755);
-            if (mk != 0 && (mcfix_orig_mkdir == NULL || mcfix_orig_access == NULL)) {
-                BOOL prevBypass = MCFIXBypassHooksActive();
-                MCFIXBypassHooksSet(YES);
-                (void)[fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
-                MCFIXBypassHooksSet(prevBypass);
-            }
-        }
-    });
-    return root;
+    // Library/Application Support (Documents if that cannot be created).
+    // Caches and tmp are purgeable and are not the world store.
+    return MCFIXResolvePersistentVFSRoot();
 }
 
 NSString *MCFIXGameDataVFSSandboxRootStd(void) {
@@ -66,8 +43,8 @@ NSString *MCFIXGameDataVFSSandboxRootStd(void) {
 }
 
 /// True for normal POSIX file paths (leading `/`). Does not treat `file://` as absolute; game paths are always filesystem strings here.
-/// IDA: world_icon.jpeg under tmp/Temp/games/.../minecraftWorlds/<id>/ — exclude from VFS redirect (logs: vfs write, tmp/Temp read MISS, Library=1).
-/// IDA tail: tmp/minecraftpe/AchievementIcons — excluded from VFS redirect (see boot ACH dirs probe).
+/// IDA sub_10062E6AC / sub_100C7CBF4: world_icon.jpeg lives under the same redirected world folder as the save.
+/// IDA sub_1005F5390: AchievementIcons stays on the tmp/minecraftpe VFS tail so mkdir and the hashed PNG share one tree.
 
 /// Copy legacy on-container saves into the Caches VFS mirror so reads/writes stay consistent.
 void MCFIXMigrateRealGameStorageToVFS(void) {
@@ -273,12 +250,6 @@ static void MCFIXEnsureGameVFSSandboxTree(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *vfs = MCFIXGameDataVFSSandboxRoot();
     NSArray<NSString *> *relPaths = @[
-        @"Library/games/com.mojang/resource_packs",
-        @"Library/games/com.mojang/resource_packs/vanilla",
-        @"Library/games/com.mojang/resource_packs/vanilla/textures",
-        @"Library/games/com.mojang/resource_packs/vanilla/textures/ui",
-        @"Library/games/com.mojang/resource_packs/vanilla/textures/ui/world_icon",
-        @"Library/games/com.mojang/resource_packs/vanilla/textures/ui/achievement",
         @"Library/games/com.mojang/skin_packs",
         @"Library/games/com.mojang/minecraftpe",
         @"Library/games/com.mojang/premium_cache",
@@ -289,7 +260,6 @@ static void MCFIXEnsureGameVFSSandboxTree(void) {
         @"tmp/minecraftpe/AchievementIcons",
         @"tmp/minecraftpe/resource_pack_download_cache",
         @"tmp/minecraftpe/games/com.mojang/minecraftpe",
-        @"tmp/minecraftpe/games/com.mojang/resource_packs",
         @"tmp/minecraftpe/games/com.mojang/skin_packs",
     ];
     BOOL prevBypass = MCFIXBypassHooksActive();
@@ -301,7 +271,10 @@ static void MCFIXEnsureGameVFSSandboxTree(void) {
     MCFIXBypassHooksSet(prevBypass);
 }
 
-/// IDA: clientId.txt, external_servers.txt, global_resource_packs.json under minecraftpe roots.
+/// IDA: clientId.txt and external_servers.txt under minecraftpe roots.
+/// global_resource_packs.json is intentionally not created. sub_10057D44C
+/// reads Temp/games/com.mojang/minecraftpe/global_resource_packs.json, and an
+/// empty array replaces the bundle vanilla pack.
 static void MCFIXSeedMinecraftPEConfigFilesInVFS(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -319,16 +292,39 @@ static void MCFIXSeedMinecraftPEConfigFilesInVFS(void) {
             clientId = @"mcfixdefaultclientid00";
         }
         NSString *clientBody = [clientId stringByAppendingString:@"\n"];
-        static NSString *const kGlobalPacks = @"[]\n";
         static NSString *const kExternalServers = @"\n";
         BOOL prevBypass = MCFIXBypassHooksActive();
         MCFIXBypassHooksSet(YES);
+        // sub_10057D44C reads Temp/games/com.mojang/minecraftpe/global_resource_packs.json.
+        // A stub of "[]" is an explicit empty pack list. Leave the file absent so
+        // the game keeps the bundle vanilla pack (gamerpic, world icon, achievements).
+        NSArray<NSString *> *packListDirs = @[
+            [vfs stringByAppendingPathComponent:@"tmp/Temp/games/com.mojang/minecraftpe"],
+            [vfs stringByAppendingPathComponent:@"tmp/minecraftpe"],
+            [vfs stringByAppendingPathComponent:@"Library/games/com.mojang/minecraftpe"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"tmp/Temp/games/com.mojang/minecraftpe"],
+            [NSHomeDirectory() stringByAppendingPathComponent:@"tmp/minecraftpe"],
+            [NSTemporaryDirectory() stringByAppendingPathComponent:@"minecraftpe"],
+            [NSTemporaryDirectory() stringByAppendingPathComponent:@"Temp/games/com.mojang/minecraftpe"],
+        ];
+        for (NSString *dir in packListDirs) {
+            NSString *stub = [dir stringByAppendingPathComponent:@"global_resource_packs.json"];
+            NSData *body = [NSData dataWithContentsOfFile:stub];
+            if (body == nil) {
+                continue;
+            }
+            NSString *text = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+            NSString *trimmed = [text stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if ([trimmed isEqualToString:@"[]"]) {
+                [fm removeItemAtPath:stub error:nil];
+            }
+        }
         for (NSString *dirRel in peDirs) {
             NSString *dir = [[vfs stringByAppendingPathComponent:dirRel] stringByStandardizingPath];
             [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             NSDictionary<NSString *, NSString *> *files = @{
                 @"clientId.txt" : clientBody,
-                @"global_resource_packs.json" : kGlobalPacks,
                 @"external_servers.txt" : kExternalServers,
             };
             for (NSString *name in files) {
@@ -347,9 +343,71 @@ static void MCFIXSeedMinecraftPEConfigFilesInVFS(void) {
     });
 }
 
+/// IDA sub_100C9BCEC passes NSTemporaryDirectory()/Temp into sub_1006E64E0.
+/// The external root is that Temp directory, not Library/games. An empty
+/// directory named world_icon or achievement on that root is what the UI
+/// texture lookup (sub_10035A088 appends "/world_icon") opens, and a directory
+/// is not a JPEG, so the renderer shows the missing texture.
+static BOOL MCFIXVFSPathIsSymlink(NSString *path) {
+    struct stat st;
+    const char *c = path.fileSystemRepresentation;
+    if (c == NULL || lstat(c, &st) != 0) {
+        return NO;
+    }
+    return S_ISLNK(st.st_mode);
+}
+
+static void MCFIXRemoveShadowTextureDirs(NSString *gamesRoot) {
+    if (gamesRoot.length == 0 || MCFIXVFSPathIsSymlink(gamesRoot)) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *rels = @[
+        @"com.mojang/resource_packs/vanilla/textures/ui/world_icon",
+        @"com.mojang/resource_packs/vanilla/textures/ui/achievement",
+    ];
+    BOOL prev = MCFIXBypassHooksActive();
+    MCFIXBypassHooksSet(YES);
+    for (NSString *rel in rels) {
+        NSString *path = [gamesRoot stringByAppendingPathComponent:rel];
+        if (MCFIXVFSPathIsSymlink(path)) {
+            continue;
+        }
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+            [fm removeItemAtPath:path error:nil];
+        }
+    }
+    // An empty external vanilla pack (no manifest) replaces the bundle pack
+    // and every UI texture, including gamerpic.png, becomes the missing texture.
+    NSString *vanilla = [gamesRoot stringByAppendingPathComponent:
+        @"com.mojang/resource_packs/vanilla"];
+    NSString *manifest = [vanilla stringByAppendingPathComponent:@"manifest.json"];
+    BOOL vanillaDir = NO;
+    if (!MCFIXVFSPathIsSymlink(vanilla) &&
+        [fm fileExistsAtPath:vanilla isDirectory:&vanillaDir] && vanillaDir &&
+        ![fm fileExistsAtPath:manifest]) {
+        [fm removeItemAtPath:vanilla error:nil];
+    }
+    MCFIXBypassHooksSet(prev);
+}
+
+static void MCFIXRemoveCachedShadowTextureDirs(void) {
+    NSString *vfs = MCFIXGameDataVFSSandboxRoot();
+    for (NSString *rel in @[ @"tmp/Temp/games", @"Library/games", @"Documents/games" ]) {
+        NSString *root = [[vfs stringByAppendingPathComponent:rel] stringByStandardizingPath];
+        MCFIXRemoveShadowTextureDirs(root);
+    }
+}
+
 void MCFIXInstallVFSSandboxLayers(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        BOOL prevVFS = MCFIXBypassHooksActive();
+        MCFIXBypassHooksSet(YES);
+        MCFIXInstallPersistentWorldStorage();
+        MCFIXBypassHooksSet(prevVFS);
+        MCFIXRemoveCachedShadowTextureDirs();
         MCFIXEnsureGameVFSSandboxTree();
         MCFIXSeedEngineOptionsTxtInVFS();
         MCFIXSeedAchievementIconsFromBundle();
@@ -370,40 +428,8 @@ void MCFIXInstallVFSSandboxLayers(void) {
 }
 
 NSString *MCFIXMinecraftSavesBasePath(void) {
-    static NSString *path;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSError *err = nil;
-        // tvOS sideload sandbox: NSApplicationSupportDirectory with create:YES can hit
-        // kernel deny(... file-write-create .../Library/Application Support) → EPERM
-        // Code 513. That mirrors MCFIXGameDataVFSSandboxRoot — use NSCachesDirectory only.
-        NSURL *u = [fm URLForDirectory:NSCachesDirectory
-                            inDomain:NSUserDomainMask
-                   appropriateForURL:nil
-                              create:YES
-                               error:&err];
-        NSString *caches = u.path;
-        if (caches.length == 0) {
-            caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-        }
-        if (caches.length == 0) {
-            caches = [[[NSHomeDirectory() stringByStandardizingPath]
-                stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:@"Caches"];
-        }
-        path = [[[caches stringByAppendingPathComponent:@"MinecraftStorageFix"]
-            stringByAppendingPathComponent:@"MinecraftSaves"] stringByStandardizingPath];
-        err = nil;
-        const char *psm = path.fileSystemRepresentation;
-        if (psm && mcfix_orig_mkdir_p(psm, (mode_t)0755) != 0) {
-            if (![fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&err] && err) {
-                MCFIXLog(MCFIXLogCatError, @"MinecraftSaves mkdir (Caches fallback): %@", err);
-            }
-        }
-        (void)[[NSURL fileURLWithPath:path isDirectory:YES]
-            setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
-    });
-    return path;
+    // Same directory the live Temp/games symlink targets. Not Caches.
+    return MCFIXResolvePersistentVFSRoot();
 }
 
 const char *MCFIXMinecraftSavesBasePathUTF8(void) {
@@ -715,83 +741,13 @@ void MCFIXGenerateDefaultProductionEntitlementFile(NSString *targetPath, NSStrin
 }
 
 void MCFIXEnsureMinecraftSavesAndMigrateFromTempIfNeeded(void) {
-    (void)MCFIXMinecraftSavesBasePath();
-    // v2: base path moved Application Support → Caches (tvOS sideload EPERM on mkdir App Support).
-    static NSString *const kMigratedTempKey = @"MinecraftStorageFix_6E64_migrated_games_com_mojang_v2";
-    static NSString *const kMigratedLegacyASKey =
-        @"MinecraftStorageFix_legacy_ApplicationSupport_MinecraftSaves_v2";
-
-    NSUserDefaults *defs = [NSUserDefaults standardUserDefaults];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *newBase = MCFIXMinecraftSavesBasePath();
-    NSString *newGames =
-        [[[newBase stringByAppendingPathComponent:@"games"] stringByAppendingPathComponent:@"com.mojang"]
-            stringByStandardizingPath];
-
-    // 1) tmp/Temp/games/com.mojang → …/Caches/…/MinecraftSaves/games/com.mojang
-    if (![defs boolForKey:kMigratedTempKey]) {
-        NSString *tempRoot =
-            [[NSTemporaryDirectory() stringByAppendingPathComponent:@"Temp"] stringByStandardizingPath];
-        NSString *oldGames = [[[tempRoot stringByAppendingPathComponent:@"games"]
-            stringByAppendingPathComponent:@"com.mojang"] stringByStandardizingPath];
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:oldGames isDirectory:&isDir] && isDir &&
-            !([fm fileExistsAtPath:newGames isDirectory:&isDir] && isDir)) {
-            NSError *e = nil;
-            if (![fm createDirectoryAtPath:newGames.stringByDeletingLastPathComponent
-                     withIntermediateDirectories:YES
-                                      attributes:nil
-                                           error:&e]) {
-                MCFIXLog(MCFIXLogCatError, @"mkdir parent for migrate: %@", e);
-            }
-            e = nil;
-            if (![fm moveItemAtPath:oldGames toPath:newGames error:&e]) {
-                MCFIXLog(MCFIXLogCatError, @"migrate games/com.mojang: %@", e);
-            } else {
-                MCFIXLogOnce(MCFIXLogCatVFS, @"migrate_games", @"migrated %@ -> %@", oldGames, newGames);
-            }
-        }
-        [defs setBool:YES forKey:kMigratedTempKey];
-        [defs synchronize];
-    }
-
-    // 2) Older builds used Library/Application Support/MinecraftSaves — move once if present.
-    if (![defs boolForKey:kMigratedLegacyASKey]) {
-        BOOL destDir = NO;
-        if ([fm fileExistsAtPath:newGames isDirectory:&destDir] && destDir) {
-            [defs setBool:YES forKey:kMigratedLegacyASKey];
-            [defs synchronize];
-        } else {
-            NSURL *asu = [fm URLForDirectory:NSApplicationSupportDirectory
-                                     inDomain:NSUserDomainMask
-                            appropriateForURL:nil
-                                       create:NO
-                                        error:nil];
-            NSString *legacyGames = nil;
-            if (asu.path.length > 0) {
-                legacyGames =
-                    [[[[asu.path stringByAppendingPathComponent:@"MinecraftSaves"]
-                        stringByAppendingPathComponent:@"games"]
-                        stringByAppendingPathComponent:@"com.mojang"] stringByStandardizingPath];
-            }
-            BOOL legDir = NO;
-            if (legacyGames.length &&
-                [fm fileExistsAtPath:legacyGames isDirectory:&legDir] && legDir) {
-                NSError *e = nil;
-                if ([fm createDirectoryAtPath:newGames.stringByDeletingLastPathComponent
-                         withIntermediateDirectories:YES
-                                          attributes:nil
-                                               error:&e]) {
-                    e = nil;
-                    if ([fm moveItemAtPath:legacyGames toPath:newGames error:&e]) {
-                        MCFIXLogOnce(MCFIXLogCatVFS, @"migrate_legacy", @"migrated legacy %@", legacyGames);
-                    } else {
-                        MCFIXLog(MCFIXLogCatError, @"legacy App Support move: %@", e);
-                    }
-                }
-            }
-            [defs setBool:YES forKey:kMigratedLegacyASKey];
-            [defs synchronize];
-        }
-    }
+    // Do not move Temp/games into Caches. That directory is purged, and moving
+    // it detaches the world folder from the path sub_1006E64E0 scans.
+    // Migration copies worlds into Application Support and leaves Temp/games
+    // as a symlink. InstallVFSSandboxLayers calls this again; both are safe.
+    BOOL prev = MCFIXBypassHooksActive();
+    MCFIXBypassHooksSet(YES);
+    MCFIXInstallPersistentWorldStorage();
+    MCFIXBypassHooksSet(prev);
+    MCFIXDiagSnapshotWorlds("boot_migrate", "after_persistent_root");
 }

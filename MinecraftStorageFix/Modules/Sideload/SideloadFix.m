@@ -19,6 +19,10 @@
 
 #import "SideloadFix.h"
 
+#ifndef MCFIX_TROLLSTORE
+#define MCFIX_TROLLSTORE 0
+#endif
+
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <StoreKit/StoreKit.h>
@@ -125,11 +129,13 @@ void MCFIXInstallSideloadFixes(void) {
             @selector(containerURLForSecurityApplicationGroupIdentifier:),
             (IMP)slf_containerURLForSecurityApplicationGroupIdentifier);
 
+#if !MCFIX_TROLLSTORE
         Class proxyCls = NSClassFromString(@"LSBundleProxy");
         if (proxyCls) {
             orig_LSBundleProxy_entitlements = (void *)SLFSwizzle(
                 proxyCls, @selector(entitlements), (IMP)slf_LSBundleProxy_entitlements);
         }
+#endif
 
         Class queueCls = NSClassFromString(@"SKPaymentQueue");
         if (queueCls) {

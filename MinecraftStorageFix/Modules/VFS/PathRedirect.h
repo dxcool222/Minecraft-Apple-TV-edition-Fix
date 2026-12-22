@@ -7,8 +7,11 @@
 // Resolves anything under those tails to a mirror tree under
 // MCFIXGameDataVFSSandboxRoot() (Library/Caches/MinecraftStorageFix/GameData/vfs).
 //
-// World-icon and AchievementIcon tails are explicitly EXCLUDED — handled
-// elsewhere — so the icon mirroring layer can manage them independently.
+// World icons and AchievementIcons use the same redirect as the directory
+// that contains them. sub_10062E6AC / sub_100C7CBF4 open
+// "<world folder>/world_icon.jpeg", and sub_1005F5390 opens
+// "<minecraftpe>/AchievementIcons/<hash>.png". Splitting those files onto
+// another tail makes the existence check and the read disagree.
 
 NSString *MCFIXPathByRedirectingGameStorage(NSString *path);
 NSURL    *MCFIXFileURLByRedirectingGameStorage(NSURL *url);

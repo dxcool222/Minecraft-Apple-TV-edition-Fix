@@ -38,8 +38,11 @@ static void MCFIXLogWorldIconAccessProbe(const char *resolvedPath, int accessRc)
 static void MCFIXLogWorldIconStatProbe(const char *resolvedPath, int statRc);
 static void MCFIXLogWorldIconFopenProbe(const char *path, const char *mode, FILE *result,
                                         const char *rawPath);
-static const char *MCFIXPOSIXResolvedPathForReadSyscall(const char *cPath, char fspath[PATH_MAX]);
 int MCFIXIsExitWipeActive(void);
+
+#ifndef MCFIX_TROLLSTORE
+#define MCFIX_TROLLSTORE 0
+#endif
 int (*mcfix_orig_stat)(const char *path, struct stat *sb) = NULL;
 FILE *(*mcfix_orig_fopen)(const char *path, const char *mode) = NULL;
 int (*mcfix_orig_fclose)(FILE *stream) = NULL;
@@ -47,6 +50,7 @@ static void MCFIXSeedMinecraftPEConfigFilesInVFS(void);
 static void MCFIXInstallVFSSandboxLayers(void);
 static void MCFIXSyncBidirectionalSkinAndPrefs(void);
 #import "Modules/CloudKit/FakeCKContainer.h"
+#import "Modules/VFS/MCFIXPersistentRoot.h"
 
 //  Xbox / MSA keychain (IDA: -[XBLKeychainStorage dictionaryForKeychainQuery:]
 //  @ ~0x101099764; literal "com.microsoft.xboxliveservices" is kSecAttrService;
@@ -146,10 +150,12 @@ static NSString *const kMCFIXFakeUbiquityToken = @"mcfix-sideload-ubiquity-token
 #import "Modules/VFS/Bootstrap.h"
 #import "Modules/VFS/PathRedirect.h"
 #import "Modules/VFS/PosixHooks.h"
+#import "Modules/VFS/MCFIXDeleteGuard.h"
 #import "Modules/Icons/AchievementIcons.h"
 #import "Modules/Icons/WorldIcon.h"
 #import "Modules/Sideload/SideloadFix.h"
 #import "Modules/Xbox/XBLFocus.h"
+#import "Modules/Keyboard/KeyboardFix.h"
 
 int64_t gMCFIXPendingGatePlatform = 0;
 void *gOrigCloudKitBootstrap = NULL;
@@ -1123,7 +1129,7 @@ static const uintptr_t kAppPlatformLoadSuccessFunc = 0x100028D68UL;
 // Even with a live `+[CKContainer defaultContainer]`, this upload path can fail
 // on sideloads and the failure cleanup can delete local world data. This no-op stops
 // the entire chain at its source: no backups, no upload, no cleanup.
-// LevelDB continues writing to the primary files in NSCachesDirectory normally.
+// LevelDB continues writing to the primary files in the world folder normally.
 
 // Saved-world load can still receive CloudKit completion callbacks that were
 // queued before the vtable/direct no-ops take effect. Force those callbacks
@@ -1206,21 +1212,37 @@ BOOL mcfix_patchVtableSlot(uintptr_t staticSlotAddr, void *newFn) {
             {"unlink",  (void *)mcfix_posix_unlink,  (void **)&mcfix_orig_unlink},
             {"rmdir",   (void *)mcfix_posix_rmdir,   (void **)&mcfix_orig_rmdir},
             {"rename",  (void *)mcfix_posix_rename,  (void **)&mcfix_orig_rename},
+            {"renameat", (void *)mcfix_posix_renameat, (void **)&mcfix_orig_renameat},
             {"chmod",   (void *)mcfix_posix_chmod,   (void **)&mcfix_orig_chmod},
             {"chown",   (void *)mcfix_posix_chown,   (void **)&mcfix_orig_chown},
             {"remove",  (void *)mcfix_posix_remove,  (void **)&mcfix_orig_remove},
+            {"removefile", (void *)mcfix_posix_removefile, (void **)&mcfix_orig_removefile},
+            {"unlinkat", (void *)mcfix_posix_unlinkat, (void **)&mcfix_orig_unlinkat},
             {"statfs",  (void *)mcfix_posix_statfs,  (void **)&mcfix_orig_statfs},
             {"symlink", (void *)mcfix_posix_symlink, (void **)&mcfix_orig_symlink},
             {"readlink", (void *)mcfix_posix_readlink, (void **)&mcfix_orig_readlink},
             {"openat",  (void *)mcfix_posix_openat,  (void **)&mcfix_orig_openat},
-            // Keychain access-group remap so sideloaded Xbox sign-in tokens
-            // land under the entitled group instead of "com.microsoft.xboxliveservices".
+#if !MCFIX_TROLLSTORE
+            // Sideload only. TrollStore keeps the original keychain access
+            // groups, including the ones iCloud uses.
             {"SecItemAdd",          (void *)mcfix_hook_SecItemAdd,          (void **)&mcfix_orig_SecItemAdd},
             {"SecItemCopyMatching", (void *)mcfix_hook_SecItemCopyMatching, (void **)&mcfix_orig_SecItemCopyMatching},
             {"SecItemUpdate",       (void *)mcfix_hook_SecItemUpdate,       (void **)&mcfix_orig_SecItemUpdate},
             {"SecItemDelete",       (void *)mcfix_hook_SecItemDelete,       (void **)&mcfix_orig_SecItemDelete},
+#endif
         };
         (void)rebind_symbols(rebs, sizeof(rebs) / sizeof(rebs[0]));
+        char hookSummary[256];
+        snprintf(hookSummary, sizeof(hookSummary),
+                 "open=%d openat=%d unlink=%d unlinkat=%d remove=%d removefile=%d rmdir=%d rename=%d renameat=%d",
+                 mcfix_orig_open != NULL, mcfix_orig_openat != NULL,
+                 mcfix_orig_unlink != NULL, mcfix_orig_unlinkat != NULL,
+                 mcfix_orig_remove != NULL, mcfix_orig_removefile != NULL,
+                 mcfix_orig_rmdir != NULL, mcfix_orig_rename != NULL,
+                 mcfix_orig_renameat != NULL);
+        MCFIXDiagLogPersistence("BOOT", "fishhook", hookSummary, NULL,
+                                (mcfix_orig_unlink && mcfix_orig_remove && mcfix_orig_rmdir && mcfix_orig_rename) ? "OK" : "PARTIAL",
+                                "rebind_symbols", 0, 0);
     });
 }
 
@@ -1277,11 +1299,15 @@ static void MCFIXStartXBLLateBindTimer(void) {
                                   (uint64_t)(50 * NSEC_PER_MSEC));
         dispatch_source_set_event_handler(src, ^{
             attempts++;
+#if MCFIX_TROLLSTORE
+            atomic_store(&sKeychainHooked, true);
+#else
             if (!atomic_load(&sKeychainHooked)) {
                 if ([MinecraftStorageFix installXBLKeychainAccessGroupFixOnce]) {
                     atomic_store(&sKeychainHooked, true);
                 }
             }
+#endif
             if (!atomic_load(&sServiceHooked)) {
                 if ([MinecraftStorageFix installXBLServiceManagerGuardsOnce]) {
                     atomic_store(&sServiceHooked, true);
@@ -1310,7 +1336,11 @@ static void MCFIXStartXBLLateBindTimer(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         MCFIXCrashTraceInstall();
-        MCFIXCrashTrace(@"+load begin build=20260523");
+#if MCFIX_TROLLSTORE
+        MCFIXCrashTrace(@"+load begin build=20261215 variant=trollstore");
+#else
+        MCFIXCrashTrace(@"+load begin build=20261215 variant=sideload");
+#endif
         // Phase A: fishhook first (POSIX hooks must exist before any mkdir/VFS I/O).
         [self installPOSIXPathRebindings];
 
@@ -1323,23 +1353,80 @@ static void MCFIXStartXBLLateBindTimer(void) {
 
         [self patchNSFileManagerLibraryGamesPathRedirect];
         [self patchNSFileManagerWorldIconUITrace];
+        [self patchVFSWorldStorageProtection];
+#if MCFIX_TROLLSTORE
+        // Native ubiquity container, identity token, and CloudKit. World bytes
+        // live in Application Support; NSTemporaryDirectory()/Temp/games is a
+        // symlink to that store, so iCloud and the game share one directory.
+        MCFIXLogOnce(MCFIXLogCatBoot, @"trollstore_native_icloud",
+                     @"trollstore: iCloud and CloudKit left on the system implementation");
+#else
         [self patchNSFileManagerStorage];
         [self patchNSFileManagerUbiquity];
+#endif
         MCFIXWarmPathRedirectCaches();
 
+#if !MCFIX_TROLLSTORE
         [self patchCloudKit];
         [self patchICloudNotificationListener];
         [self installUbiquityNotificationGuard];
 
         [self patchICloudGate];
+#endif
         MCFIXDiagInstallLifecycleHooks();
         MCFIXDiagStartWatchdog();
 
         MCFIXInstallSideloadFixes();
         MCFIXInstallXBLFocusFix();
+        MCFIXInstallKeyboardFix();
         [self patchSideloadPushAndUserNotifications];
 
         MCFIXStartXBLLateBindTimer();
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *n) {
+            (void)n;
+            MCFIXSetWorldLifecycleState("resign_active");
+            MCFIXDiagSnapshotWorlds("will_resign_active", NULL);
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *n) {
+            (void)n;
+            MCFIXSetWorldLifecycleState("background");
+            MCFIXDiagSnapshotWorlds("did_enter_background", NULL);
+        }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *n) {
+            (void)n;
+            MCFIXSetWorldLifecycleState("terminating");
+            MCFIXDiagSnapshotWorlds("will_terminate", NULL);
+        }];
+
+        {
+            NSString *liveGames = [NSTemporaryDirectory() stringByAppendingPathComponent:@"Temp/games"];
+            char linkTarget[PATH_MAX] = {0};
+            ssize_t ln = readlink(liveGames.fileSystemRepresentation, linkTarget, sizeof(linkTarget) - 1);
+            if (ln > 0) linkTarget[ln] = '\0';
+            MCFIXSetWorldLifecycleState("menu");
+            MCFIXDiagLogPersistence("BOOT", "init",
+                                    liveGames.fileSystemRepresentation,
+                                    ln > 0 ? linkTarget : "(not_symlink)",
+#if MCFIX_TROLLSTORE
+                                    "TROLLSTORE",
+#else
+                                    "SIDELOAD",
+#endif
+                                    MCFIXPersistentRootResolutionSummary(),
+                                    0, ln > 0 ? 0 : errno);
+            MCFIXDiagSnapshotWorlds("boot_complete", NULL);
+        }
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             [MCFIXFTPServer start];
@@ -1422,6 +1509,22 @@ static void MCFIXStartXBLLateBindTimer(void) {
 
 #pragma mark - Layers 5 & 7 — C++ iCloud Gate Vtable Bypass + Dispatcher Patch
 
++ (void)patchVFSWorldStorageProtection {
+    int baseSlots = MCFIXInstallLocalBaseFileSystemSideload();
+    BOOL okSyncCloud = mcfix_patchVtableSlot(kIcloudSyncFromCloudSlot, (void *)mcfix_iCloudFSSyncFromCloud);
+    BOOL okFetchWld  = mcfix_patchVtableSlot(kIcloudFetchWorldSlot, (void *)mcfix_iCloudFSFetchWorld);
+    BOOL okDelWorld  = mcfix_patchVtableSlot(kIcloudDeleteWorldSlot, (void *)mcfix_iCloudFSDeleteWorld);
+    BOOL okRemDir    = mcfix_patchVtableSlot(kIcloudRemoveDirSlot, (void *)mcfix_iCloudFSRemoveFolder);
+
+    char vtSummary[192];
+    snprintf(vtSummary, sizeof(vtSummary),
+             "baseFS=%d/10 syncFromCloud=%d fetchWorld=%d deleteWorld=%d removeDir=%d",
+             baseSlots, okSyncCloud ? 1 : 0, okFetchWld ? 1 : 0, okDelWorld ? 1 : 0, okRemDir ? 1 : 0);
+    MCFIXDiagLogPersistence("BOOT", "vtable_world_guard", vtSummary, NULL,
+                            (okSyncCloud && okFetchWld && okDelWorld && okRemDir) ? "OK" : "PARTIAL",
+                            "icloud_fs_vtbl", 0, 0);
+}
+
 + (void)patchICloudGate {
     MCFIXLogOnce(MCFIXLogCatBoot, @"patch_icloud",
                  @"sideload: iCloud gate + dispatcher vtable patches (tweak-1 logic)");
@@ -1441,15 +1544,12 @@ static void MCFIXStartXBLLateBindTimer(void) {
 
     BOOL ok13a = mcfix_patchVtableSlot(kNoQuerySlot, (void *)mcfix_syncSystemNoOp);
 
-    BOOL ok13b = mcfix_patchVtableSlot(kNoWipeQueueSlot, (void *)mcfix_syncSystemNoOp);
-
     MCFIXVerifyVtableSlot(kSyncSlot, (void *)mcfix_syncSystemNoOp, "upload");
     MCFIXVerifyVtableSlot(kNoQuerySlot, (void *)mcfix_syncSystemNoOp, "query");
-    MCFIXVerifyVtableSlot(kNoWipeQueueSlot, (void *)mcfix_syncSystemNoOp, "wipe");
 
-    MCFIXDiagLog(@"vtable patches gate1=%d gate2=%d gate3=%d perms=%d io=%d/%d sync=%d/%d/%d",
+    MCFIXDiagLog(@"vtable patches gate1=%d gate2=%d gate3=%d perms=%d io=%d/%d sync=%d/%d",
                  ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok7 ? 1 : 0,
-                 ok8 ? 1 : 0, ok9 ? 1 : 0, ok11 ? 1 : 0, ok13a ? 1 : 0, ok13b ? 1 : 0);
+                 ok8 ? 1 : 0, ok9 ? 1 : 0, ok11 ? 1 : 0, ok13a ? 1 : 0);
     (void)ok1;
     (void)ok2;
     (void)ok3;
@@ -1458,7 +1558,6 @@ static void MCFIXStartXBLLateBindTimer(void) {
     (void)ok9;
     (void)ok11;
     (void)ok13a;
-    (void)ok13b;
 }
 
 #pragma mark - Layer 6a — Library/games + Documents/games → Caches/.../GameData/vfs
@@ -1488,6 +1587,8 @@ static void MCFIXStartXBLLateBindTimer(void) {
     swap(@selector(isWritableFileAtPath:), @selector(mcfix_games_isWritableFileAtPath:));
     swap(@selector(copyItemAtURL:toURL:error:), @selector(mcfix_games_copyItemAtURL:toURL:error:));
     swap(@selector(moveItemAtURL:toURL:error:), @selector(mcfix_games_moveItemAtURL:toURL:error:));
+    swap(@selector(replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:),
+         @selector(mcfix_games_replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:));
     swap(@selector(removeItemAtURL:error:), @selector(mcfix_games_removeItemAtURL:error:));
     // Belt-and-suspenders: URL-based directory listing may bypass opendir hook on some
     // NSFileManager codepaths. Swizzle both variants so world discovery always sees Caches.
@@ -1497,19 +1598,47 @@ static void MCFIXStartXBLLateBindTimer(void) {
          @selector(mcfix_games_enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:));
 }
 
-/// Trace-only: NSData/Foundation reads of world_icon (Bedrock may bypass libc fopen for thumbnails).
+/// Redirect + trace Foundation file reads (NSFileManager + NSData class methods).
+/// IDA sub_1006E74CC (AppPlatform_ios_tvOS::readAssetFile) calls +[NSData dataWithContentsOfFile:]
+/// for RawPath textures (world_icon.jpeg / custom_icon.jpeg).
 + (void)patchNSFileManagerWorldIconUITrace {
-    Class c = [NSFileManager class];
-    void (^swap)(SEL, SEL) = ^(SEL a, SEL b) {
-        Method o = class_getInstanceMethod(c, a);
-        Method t = class_getInstanceMethod([MinecraftStorageFix class], b);
+    int swapped = 0;
+    Class fmCls = [NSFileManager class];
+    Method fmOrig = class_getInstanceMethod(fmCls, @selector(contentsAtPath:));
+    Method fmSwiz = class_getInstanceMethod(fmCls, @selector(mcfix_worldIcon_contentsAtPath:));
+    if (fmOrig && fmSwiz) {
+        method_exchangeImplementations(fmOrig, fmSwiz);
+        swapped++;
+    }
+
+    Class dataMeta = object_getClass([NSData class]);
+    BOOL (^swapClass)(SEL, SEL) = ^BOOL(SEL a, SEL b) {
+        Method o = class_getInstanceMethod(dataMeta, a);
+        Method t = class_getInstanceMethod(dataMeta, b);
         if (o && t) {
             method_exchangeImplementations(o, t);
+            return YES;
         }
+        return NO;
     };
-    swap(@selector(contentsAtPath:), @selector(mcfix_worldIcon_contentsAtPath:));
-    swap(@selector(dataWithContentsOfFile:options:error:),
-         @selector(mcfix_worldIcon_dataWithContentsOfFile:options:error:));
+    if (swapClass(@selector(dataWithContentsOfFile:),
+                  @selector(mcfix_worldIcon_dataWithContentsOfFile:))) {
+        swapped++;
+    }
+    if (swapClass(@selector(dataWithContentsOfFile:options:error:),
+                  @selector(mcfix_worldIcon_dataWithContentsOfFile:options:error:))) {
+        swapped++;
+    }
+    if (swapClass(@selector(dataWithContentsOfURL:),
+                  @selector(mcfix_worldIcon_dataWithContentsOfURL:))) {
+        swapped++;
+    }
+    if (swapClass(@selector(dataWithContentsOfURL:options:error:),
+                  @selector(mcfix_worldIcon_dataWithContentsOfURL:options:error:))) {
+        swapped++;
+    }
+    MCFIXDiagLogPersistence("BOOT", "world_icon_nsdata", NULL, NULL,
+                            swapped >= 2 ? "OK" : "PARTIAL", "nsdata_swizzle", swapped, 0);
 }
 
 #pragma mark - Layer 6 — NSFileManager URLForUbiquityContainerIdentifier:

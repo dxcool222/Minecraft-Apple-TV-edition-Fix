@@ -1,7 +1,6 @@
-// Minimal binary catalog stub — byte layout must match working tweak-1-1.3_works.
-// IDA sub_100854430 @ 0x100854560: 256 bytes, byte[0]==0, magic @ offset 4 == 0x9BCFBADF,
-// version length byte[1], version C-string @ byte[2..] (must NOT overlap offset 4).
-// Working stub: byte[1]=0 (empty version), magic intact, byte[16..17] auxiliary (ignored offline).
+// Minimal binary catalog stub.
+// IDA sub_100854430: file length 256, byte[0]==0, uint32 at offset 4 == 0x9BCFB9FC
+// (CMP W8, W9 at 0x100854548). Byte 16 is the length of the C string at offset 17.
 
 #import "CatalogStub.h"
 #import "MCFIXGameDataVFS.h"
@@ -24,7 +23,7 @@ static BOOL MCFIXCatalogStubBytesValidWorkingLayout(const unsigned char *b, size
     if (b[0] != 0 || b[1] != 0) {
         return NO;
     }
-    if (*(const uint32_t *)(b + 4) != (uint32_t)0x9BCFBADF) {
+    if (*(const uint32_t *)(b + 4) != (uint32_t)0x9BCFB9FC) {
         return NO;
     }
     return YES;
@@ -48,7 +47,7 @@ BOOL MCFIXWriteBinaryCatalogStubInDirectory(NSString *dir) {
     }
 
     unsigned char buf[256] = {0};
-    *(uint32_t *)(buf + 4) = (uint32_t)0x9BCFBADF;
+    *(uint32_t *)(buf + 4) = (uint32_t)0x9BCFB9FC;
     buf[16] = 1;
     buf[17] = '1';
 

@@ -1,12 +1,9 @@
 // Game-storage path redirection.
 //
-// The Minecraft sideload writes save data to "Library/games" and
-// "Documents/games" under NSHomeDirectory(), plus some content roots
-// under NSTemporaryDirectory(). Library and Documents are read-only on
-// strict tvOS sideload profiles, and tmp/ is purged under storage
-// pressure. Every tail listed in MCFIXTailNeedsGameVFSCacheRedirect
-// gets remapped into a mirror tree under MCFIXGameDataVFSSandboxRoot()
-// (Library/Caches/MinecraftStorageFix/GameData/vfs/<tail>).
+// Sideload remaps only minecraftWorlds into the Application Support VFS.
+// Resource packs, AchievementIcons, and NSTemporaryDirectory()/minecraftpe
+// stay on the path the game built, matching TrollStore. Temp/games is a
+// symlink into that VFS, so worlds survive after tvOS purges tmp.
 //
 // The redirection runs from both NSFileManager swizzles (NSURL paths)
 // and from the POSIX fishhook layer (C path strings), so it must be
@@ -28,6 +25,10 @@
 #import "MCFIXBypass.h"
 #import "../Internal/MCFIXPosixOrigs.h"
 #import "../Internal/MCFIXState.h"
+
+#ifndef MCFIX_TROLLSTORE
+#define MCFIX_TROLLSTORE 0
+#endif
 #import "../Log/MCFIXCrashTrace.h"
 #import <stdatomic.h>
 #import "../Marketplace/MCFIXMarketplaceIdentity.h"
@@ -135,16 +136,21 @@ BOOL MCFIXStringIsAbsolutePOSIXPath(NSString *s) {
 
 BOOL MCFIXTailNeedsGameVFSCacheRedirect(NSString *tail) {
     if (tail.length == 0) return NO;
+    // Worlds only. sub_1006E8948 stores the external root at
+    // NSTemporaryDirectory()/Temp/games/com.mojang/, and sub_100792E1C appends
+    // "minecraftpe/" before global_resource_packs.json. sub_100792D10 builds
+    // NSTemporaryDirectory()/minecraftpe for AchievementIcons. Redirecting those
+    // whole trees sent the vanilla pack and the icon files to a different
+    // directory than the one TrollStore leaves in place. The Temp/games symlink
+    // already persists everything under that root, including minecraftWorlds.
     static NSArray<NSString *> *prefixes;
     static dispatch_once_t ponce;
     dispatch_once(&ponce, ^{
         prefixes = @[
-            @"Library/games",
-            @"Documents/games",
-            @"tmp/Temp/games",
-            @"tmp/Temp/internal",
-            @"tmp/minecraftpe",
-            @"tmp/XBLStoage.json",
+            @"Library/games/com.mojang/minecraftWorlds",
+            @"Documents/games/com.mojang/minecraftWorlds",
+            @"tmp/Temp/games/com.mojang/minecraftWorlds",
+            @"tmp/minecraftpe/games/com.mojang/minecraftWorlds",
         ];
     });
     for (NSString *pre in prefixes) {
@@ -227,6 +233,15 @@ BOOL MCFIXPathIsContainerGameDataForDiag(NSString *path) {
 }
 
 NSString *MCFIXPathByRedirectingGameStorage(NSString *path) {
+#if MCFIX_TROLLSTORE
+    // sub_100C9BCEC stores the external root at NSTemporaryDirectory()/Temp.
+    // The path string stays the live container path so native iCloud keeps
+    // reading it. MCFIXInstallPersistentWorldStorage makes Temp/games a symlink
+    // into Library/Application Support, which is the copy that survives after
+    // tvOS purges tmp. Rewriting the path here would hide that directory from
+    // iCloud again.
+    return path;
+#else
     if (path.length == 0) return path;
 
     MCFIXWarmPathRedirectCaches();
@@ -293,13 +308,12 @@ NSString *MCFIXPathByRedirectingGameStorage(NSString *path) {
         }
         return MCFIXCanonicalizeEntitlementStoragePath(path);
     }
-    if (MCFIXTailIsAchievementIconPath(tail)) {
-        MCFIXLogOnce(MCFIXLogCatVFS, @"ach_redirect_skip",
-                     @"ACH redirect=skip in=%@ out=%@ tail=%@",
-                     std, std, tail);
-        if (!MCFIXStringIsAbsolutePOSIXPath(path)) return std;
-        return MCFIXCanonicalizeEntitlementStoragePath(path);
-    }
+    // AchievementIcons stays on the same VFS tail as its parent.
+    // sub_100792D10 + sub_1005F5160 build
+    //   NSTemporaryDirectory()/minecraftpe/AchievementIcons
+    // and sub_100798E84 mkdir()s each parent with access()/mkdir().
+    // Skipping only the AchievementIcons child left the parent in VFS and the
+    // child on $HOME/tmp, so mkdir failed and sub_1005F5390 returned no icon path.
 
     // Phase B still running: keep I/O on legacy $HOME until migrations finish.
     if (!atomic_load(&gMCFIXBootstrapReady)) {
@@ -336,6 +350,7 @@ NSString *MCFIXPathByRedirectingGameStorage(NSString *path) {
         MCFIXCrashTrace(@"path vfs_redirect marketplace in=%@ out=%@", path, redirected);
     }
     return MCFIXCanonicalizeEntitlementStoragePath(redirected);
+#endif
 }
 
 NSURL *MCFIXFileURLByRedirectingGameStorage(NSURL *url) {

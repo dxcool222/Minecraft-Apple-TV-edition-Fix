@@ -18,15 +18,19 @@
 #import "../Icons/WorldIcon.h"
 #import "../Internal/MCFIXPosixOrigs.h"
 #import "../Marketplace/CatalogStub.h"
+
 #import "MCFIXBypass.h"
+#import "MCFIXDeleteGuard.h"
 #import "MCFIXGameDataVFS.h"
 #import "MCFIXLog.h"
 
 #import <dirent.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <limits.h>
 #import <stdarg.h>
 #import <stdatomic.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
@@ -152,37 +156,34 @@ static const char *MCFIXPOSIXResolvedPathForSyscall(const char *cPath, char fspa
     }
 }
 
-/// Read-only world_icon: redirect then alias every tail to canonical vfs/tmp/Temp/.../world_icon.jpeg.
-static const char *MCFIXPOSIXResolvedPathForReadSyscall(const char *cPath, char fspath[PATH_MAX]) {
-    if (cPath == NULL) {
-        return NULL;
+static const char *MCFIXPOSIXResolvedPathForAtSyscall(int fd, const char *cPath,
+                                                     char fspath[PATH_MAX],
+                                                     BOOL *outUsedAtJoin) {
+    if (outUsedAtJoin) *outUsedAtJoin = NO;
+    if (cPath == NULL) return NULL;
+    if (cPath[0] == '/') {
+        return MCFIXPOSIXResolvedPathForSyscall(cPath, fspath);
     }
-    @autoreleasepool {
-        NSString *ns = [NSString stringWithUTF8String:cPath];
-        if (ns == nil || ns.length == 0) {
-            return cPath;
-        }
-        NSString *res = MCFIXPathByRedirectingGameStorage(ns);
-        if ([res rangeOfString:@"world_icon"].location != NSNotFound) {
-            res = MCFIXWorldIconAliasReadPath(res);
-        }
-        if (!atomic_load(&gMCFIXBootstrapReady)) {
-            if ([res isEqualToString:ns]) {
-                return cPath;
-            }
-            if (![res getFileSystemRepresentation:fspath maxLength:(NSUInteger)PATH_MAX]) {
-                return NULL;
-            }
-            return fspath;
-        }
-        if ([res isEqualToString:ns]) {
-            return cPath;
-        }
-        if (![res getFileSystemRepresentation:fspath maxLength:(NSUInteger)PATH_MAX]) {
-            return NULL;
-        }
+    if (fd == AT_FDCWD) {
+        return MCFIXPOSIXResolvedPathForSyscall(cPath, fspath);
+    }
+    char dirbuf[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, dirbuf) != 0) {
+        return MCFIXPOSIXResolvedPathForSyscall(cPath, fspath);
+    }
+    char combined[PATH_MAX];
+    if (strcmp(cPath, ".") == 0) {
+        strlcpy(combined, dirbuf, sizeof(combined));
+    } else {
+        snprintf(combined, sizeof(combined), "%s/%s", dirbuf, cPath);
+    }
+    if (outUsedAtJoin) *outUsedAtJoin = YES;
+    const char *res = MCFIXPOSIXResolvedPathForSyscall(combined, fspath);
+    if (res == combined) {
+        strlcpy(fspath, combined, PATH_MAX);
         return fspath;
     }
+    return res;
 }
 
 int (*mcfix_orig_open)(const char *path, int oflag, ...) = NULL;
@@ -190,9 +191,12 @@ int (*mcfix_orig_lstat)(const char *path, struct stat *sb) = NULL;
 int (*mcfix_orig_unlink)(const char *path) = NULL;
 int (*mcfix_orig_rmdir)(const char *path) = NULL;
 int (*mcfix_orig_rename)(const char *oldpath, const char *newpath) = NULL;
+int (*mcfix_orig_renameat)(int fromfd, const char *oldpath, int tofd, const char *newpath) = NULL;
 int (*mcfix_orig_chmod)(const char *path, mode_t mode) = NULL;
 int (*mcfix_orig_chown)(const char *path, uid_t owner, gid_t group) = NULL;
 int (*mcfix_orig_remove)(const char *path) = NULL;
+int (*mcfix_orig_removefile)(const char *path, struct stat *st, int flags) = NULL;
+int (*mcfix_orig_unlinkat)(int fd, const char *path, int flag) = NULL;
 int (*mcfix_orig_statfs)(const char *path, struct statfs *buf) = NULL;
 int (*mcfix_orig_symlink)(const char *name1, const char *name2) = NULL;
 int (*mcfix_orig_readlink)(const char *path, char *buf, size_t bufsiz) = NULL;
@@ -338,9 +342,10 @@ int mcfix_posix_open(const char *path, int oflag, ...) {
     char buf[PATH_MAX];
     BOOL worldIconRead = (strstr(path, "world_icon") != NULL &&
                           (oflag & O_ACCMODE) == O_RDONLY);
-    const char *p = worldIconRead
-        ? MCFIXPOSIXResolvedPathForReadSyscall(path, buf)
-        : MCFIXPOSIXResolvedPathForSyscall(path, buf);
+    // sub_1007984B0 checks the icon with access(), and sub_10062E6AC /
+    // sub_100C7CBF4 open the same "<world folder>/world_icon.jpeg" string.
+    // Reads use the same redirect as writes so both hit that file.
+    const char *p = MCFIXPOSIXResolvedPathForSyscall(path, buf);
     if (p == NULL) {
         errno = EINVAL;
         return -1;
@@ -352,6 +357,12 @@ int mcfix_posix_open(const char *path, int oflag, ...) {
     if (strstr(p, "world_icon") != NULL && (oflag & (O_WRONLY | O_RDWR))) {
         MCFIXLogOnce(MCFIXLogCatIcon, @"world_open_write",
                      @"WORLD open write path=%s oflag=0x%x", p, oflag);
+    }
+    if (strstr(p, "minecraftWorlds/") != NULL &&
+        (strstr(p, "/db/CURRENT") != NULL || strstr(p, "/level.dat") != NULL)) {
+        MCFIXDiagLogPersistence("POSIX", "open", path, p,
+                                (oflag & (O_WRONLY | O_RDWR | O_CREAT)) ? "WRITE" : "READ",
+                                "world_io", 0, 0);
     }
     if (oflag & O_CREAT) {
         int fd = mcfix_orig_open(p, oflag, cmode);
@@ -395,12 +406,7 @@ static FILE *mcfix_fopen_impl(const char *path, const char *mode,
         return orig(path, mode);
     }
     char buf[PATH_MAX];
-    BOOL isWriteMode = (mode[0] == 'w' || mode[0] == 'a' ||
-                        (mode[0] == 'r' && strchr(mode, '+') != NULL));
-    BOOL worldIconRead = (strstr(path, "world_icon") != NULL && mode[0] == 'r' && !isWriteMode);
-    const char *p = worldIconRead
-        ? MCFIXPOSIXResolvedPathForReadSyscall(path, buf)
-        : MCFIXPOSIXResolvedPathForSyscall(path, buf);
+    const char *p = MCFIXPOSIXResolvedPathForSyscall(path, buf);
     if (p == NULL) {
         errno = EINVAL;
         return NULL;
@@ -506,6 +512,14 @@ int mcfix_posix_access(const char *path, int amode) {
     return mcfix_orig_access(p, amode);
 }
 
+static int MCFIXIsMinecraftWorldsRootDir(const char *p) {
+    if (!p) return 0;
+    size_t len = strlen(p);
+    if (len >= 16 && strcmp(p + len - 16, "/minecraftWorlds") == 0) return 1;
+    if (len >= 17 && strcmp(p + len - 17, "/minecraftWorlds/") == 0) return 1;
+    return 0;
+}
+
 static DIR *mcfix_opendir_impl(const char *path, DIR *(*orig)(const char *)) {
     if (path == NULL) {
         errno = EINVAL;
@@ -524,7 +538,13 @@ static DIR *mcfix_opendir_impl(const char *path, DIR *(*orig)(const char *)) {
         errno = EINVAL;
         return NULL;
     }
-    return orig(p);
+    DIR *d = orig(p);
+    if (MCFIXIsMinecraftWorldsRootDir(p)) {
+        MCFIXDiagLogPersistence("POSIX", "opendir", path, p, d ? "OK" : "ERR",
+                                "world_enum", d ? 0 : -1, d ? 0 : errno);
+        MCFIXDiagSnapshotWorlds("world_enum", p);
+    }
+    return d;
 }
 
 DIR *mcfix_posix_opendir(const char *path) {
@@ -542,25 +562,6 @@ DIR *mcfix_posix_opendir_inode64(const char *path) {
 // ---------------------------------------------------------------------------
 
 #include <stdatomic.h>
-
-static _Atomic uint64_t gMCFIXExitWipeUntilNs = 0;
-
-static uint64_t MCFIXMonotonicNs(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static void MCFIXMarkExitWipe(void) {
-    atomic_store(&gMCFIXExitWipeUntilNs, MCFIXMonotonicNs() + 2000000000ull);
-}
-
-int MCFIXIsExitWipeActive(void) {
-    uint64_t until = atomic_load(&gMCFIXExitWipeUntilNs);
-    return until != 0 && MCFIXMonotonicNs() < until;
-}
 
 static int MCFIXIsEphemeralMinecraftPEPath(const char *p) {
     if (!p) {
@@ -610,7 +611,7 @@ static int MCFIXPathEndsWithMinecraftWorldsDir(const char *p) {
 }
 
 static int MCFIXIsLevelDatSaveRotationCleanup(const char *p) {
-    if (!p) {
+    if (!p || MCFIXIsExitWipeActive() || MCFIXIsSyncWipeGuardActive()) {
         return 0;
     }
     const char *slash = strrchr(p, '/');
@@ -625,49 +626,54 @@ static int MCFIXIsLevelDatSaveRotationCleanup(const char *p) {
     }
     memcpy(dir, p, dirLen);
     dir[dirLen] = '\0';
-    char sibling[PATH_MAX];
-    snprintf(sibling, sizeof(sibling), "%s/level.dat_old", dir);
+    // sub_100C73FEC keeps level.dat_old permanently on disk between saves; checking
+    // level.dat_old would unblock every future level.dat unlink! Only treat it as
+    // an active atomic rotation when transient level.dat_new exists in the folder.
+    char siblingNew[PATH_MAX];
+    snprintf(siblingNew, sizeof(siblingNew), "%s/level.dat_new", dir);
     struct stat st;
-    if (stat(sibling, &st) == 0) {
-        return 1;
-    }
-    snprintf(sibling, sizeof(sibling), "%s/level.dat_new", dir);
-    if (stat(sibling, &st) == 0) {
+    if (mcfix_orig_stat ? (mcfix_orig_stat(siblingNew, &st) == 0) : (stat(siblingNew, &st) == 0)) {
         return 1;
     }
     return 0;
 }
 
 static int MCFIXShouldBlockRemove(const char *p) {
-    if (MCFIXIsProtectedPersistPath(p)) {
+    if (MCFIXIsProtectedPersistPath(p) || MCFIXDeleteGuardProtectsLiveRoot(p)) {
         return 1;
+    }
+    // 1: blocked (cloud/sync/recursive wipe), 0: allowed (verified UI delete,
+    // LevelDB PosixEnv maintenance, save rotation, or thumbnail), -1: fallback.
+    int wipe = MCFIXDeleteGuardClassify(p, 0);
+    if (wipe == 1) {
+        return 1;
+    }
+    if (wipe == 0) {
+        return 0;
     }
     if (!p || !strstr(p, "minecraftWorlds")) {
         return 0;
     }
     const char *slash = strrchr(p, '/');
     const char *fn    = slash ? slash + 1 : p;
+    if (strcmp(fn, "level.dat_new") == 0 || strcmp(fn, "level.dat_old") == 0 ||
+        strcmp(fn, "import_lock") == 0 || strstr(fn, "-SYNC-") != NULL ||
+        strstr(fn, ".dbtmp") != NULL) {
+        return 0;
+    }
     if (MCFIXIsInsideWorldLevelDB(p)) {
-        // Normal play: LevelDB must delete old MANIFEST/.ldb. Exit wipe (NO!.txt
-        // 13:50:28) does the same after blocked level.dat — gate on that flag.
-        if (MCFIXIsExitWipeActive()) {
+        // Fallback: unknown caller with no LevelDB frame on stack.
+        // Only LOCK/LOG are safe to unlink without an active LevelDB frame;
+        // block wiping CURRENT / MANIFEST-* / .ldb / .log!
+        if (MCFIXIsExitWipeActive() || MCFIXIsSyncWipeGuardActive()) {
             return 1;
         }
-        if (strcmp(fn, "LOCK") == 0) {
+        if (strcmp(fn, "LOCK") == 0 || strcmp(fn, "LOG") == 0 || strcmp(fn, "LOG.old") == 0) {
             return 0;
         }
-        if (strstr(fn, ".dbtmp")) {
-            return 0;
-        }
-        return 0;
+        return 1;
     }
     if (strcmp(fn, "LOCK") == 0) {
-        return 0;
-    }
-    if (strcmp(fn, "level.dat_new") == 0 || strcmp(fn, "level.dat_old") == 0) {
-        return 0;
-    }
-    if (strstr(fn, ".dbtmp")) {
         return 0;
     }
     if (strcmp(fn, "level.dat") == 0) {
@@ -677,31 +683,16 @@ static int MCFIXShouldBlockRemove(const char *p) {
         MCFIXMarkExitWipe();
         return 1;
     }
-    if (strstr(fn, "world_icon")) {
-        if (MCFIXIsExitWipeActive()) {
+    if (strstr(fn, "world_icon") || strstr(fn, "custom_icon")) {
+        if (MCFIXIsExitWipeActive() || MCFIXIsSyncWipeGuardActive()) {
             return 1;
-        }
-        // IDA: may unlink before fopen(wb); allow only during active save rewrite window.
-        if (__atomic_load_n(&gMCFIXWorldIconSaveRewriteAllow, __ATOMIC_RELAXED) != 0) {
-            return 0;
-        }
-        // Relaunch/list teardown: block remove when canonical icon exists (logs: grey icon).
-        @autoreleasepool {
-            NSString *wid = MCFIXWorldIdFromWorldIconPath([NSString stringWithUTF8String:p]);
-            if (wid.length) {
-                off_t canonBytes = MCFIXWorldIconFileBytes(MCFIXWorldIconCanonicalVFSPath(wid));
-                if (canonBytes >= 256) {
-                    return 1;
-                }
-            }
         }
         return 0;
     }
-    if (strcmp(fn, "levelname.txt") == 0) {
+    if (strcmp(fn, "levelname.txt") == 0 ||
+        strstr(fn, "world_behavior_packs") != NULL ||
+        strstr(fn, "world_resource_packs") != NULL) {
         MCFIXMarkExitWipe();
-        return 1;
-    }
-    if (strstr(fn, "world_behavior_packs")) {
         return 1;
     }
     return 0;
@@ -714,16 +705,21 @@ static int MCFIXShouldBlockRmdir(const char *p) {
     if (MCFIXIsEphemeralMinecraftPEPath(p)) {
         return 0;
     }
-    if (MCFIXIsProtectedPersistPath(p)) {
+    if (MCFIXIsProtectedPersistPath(p) || MCFIXDeleteGuardProtectsLiveRoot(p)) {
         return 1;
+    }
+    int wipe = MCFIXDeleteGuardClassify(p, 1);
+    if (wipe == 1) {
+        return 1;
+    }
+    if (wipe == 0) {
+        return 0;
     }
     if (strstr(p, "minecraftWorlds")) {
         if (MCFIXPathEndsWithMinecraftWorldsDir(p)) {
             return 1;
         }
-        if (MCFIXIsInsideWorldLevelDB(p)) {
-            return 0;
-        }
+        // Fallback: protect ALL directories under minecraftWorlds (including /db!).
         if (strstr(p, "/minecraftWorlds/") != NULL) {
             return 1;
         }
@@ -765,6 +761,7 @@ int mcfix_posix_unlink(const char *path) {
         return rc;
     }
     if (MCFIXShouldBlockRemove(p)) {
+        MCFIXDiagLogPersistence("GUARD", "unlink", path, p, "BLOCK", "should_block_remove", 0, 0);
         MCFIXLogOnce(MCFIXLogCatFSGuard, [NSString stringWithFormat:@"unlink_blk_%s", p],
                      @"UNLINK BLOCKED %s", p);
         errno = 0;
@@ -775,7 +772,12 @@ int mcfix_posix_unlink(const char *path) {
         strstr(p, ".ldb") || strstr(p, "LOCK")) {
         MCFIXLogRate(MCFIXLogCatFSGuard, @"unlink_sample", 10.0, @"UNLINK %s", p);
     }
-    return mcfix_orig_unlink(p);
+    int urc = mcfix_orig_unlink(p);
+    if (strstr(p, "minecraftWorlds") &&
+        (strstr(p, "level.dat") || strstr(p, "levelname") || strstr(p, "MANIFEST") || strstr(p, "CURRENT"))) {
+        MCFIXDiagLogPersistence("POSIX", "unlink", path, p, "ALLOW", "permitted", urc, urc == 0 ? 0 : errno);
+    }
+    return urc;
 }
 
 int mcfix_posix_rmdir(const char *path) {
@@ -797,6 +799,7 @@ int mcfix_posix_rmdir(const char *path) {
         return -1;
     }
     if (MCFIXShouldBlockRmdir(p)) {
+        MCFIXDiagLogPersistence("GUARD", "rmdir", path, p, "BLOCK", "should_block_rmdir", 0, 0);
         MCFIXLogOnce(MCFIXLogCatFSGuard, [NSString stringWithFormat:@"rmdir_blk_%s", p],
                      @"RMDIR BLOCKED %s", p);
         errno = 0;
@@ -805,7 +808,11 @@ int mcfix_posix_rmdir(const char *path) {
     if (strstr(p, "com.mojang")) {
         MCFIXLogRate(MCFIXLogCatFSGuard, @"rmdir_sample", 10.0, @"RMDIR %s", p);
     }
-    return mcfix_orig_rmdir(p);
+    int rrc = mcfix_orig_rmdir(p);
+    if (strstr(p, "minecraftWorlds")) {
+        MCFIXDiagLogPersistence("POSIX", "rmdir", path, p, "ALLOW", "permitted", rrc, rrc == 0 ? 0 : errno);
+    }
+    return rrc;
 }
 
 int mcfix_posix_rename(const char *oldpath, const char *newpath) {
@@ -827,6 +834,11 @@ int mcfix_posix_rename(const char *oldpath, const char *newpath) {
     if (po == NULL || pn == NULL) {
         errno = EINVAL;
         return -1;
+    }
+    if (MCFIXDeleteGuardProtectsLiveRoot(po) || MCFIXDeleteGuardProtectsLiveRoot(pn)) {
+        MCFIXDiagLogPersistence("GUARD", "rename", oldpath, po, "BLOCK", "live_root", 0, 0);
+        errno = 0;
+        return 0;
     }
 
     if (strstr(po, "world_icon") != NULL || strstr(pn, "world_icon") != NULL) {
@@ -954,7 +966,51 @@ int mcfix_posix_rename(const char *oldpath, const char *newpath) {
         }
     }
 
+    if (isSavePath) {
+        MCFIXDiagLogPersistence("POSIX", "rename", oldpath, pn,
+                                result == 0 ? "OK" : "ERR", po, result, result == 0 ? 0 : errno);
+        if (result == 0 && pn && strlen(pn) >= 10 &&
+            strcmp(pn + strlen(pn) - 10, "/level.dat") == 0) {
+            MCFIXDiagSnapshotWorlds("level_dat_commit", pn);
+        }
+    }
     return result;
+}
+
+int mcfix_posix_renameat(int fromfd, const char *oldpath, int tofd, const char *newpath) {
+    if (oldpath == NULL || newpath == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mcfix_orig_renameat == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (MCFIXBypassHooksActive()) {
+        return mcfix_orig_renameat(fromfd, oldpath, tofd, newpath);
+    }
+    char bo[PATH_MAX], bn[PATH_MAX];
+    BOOL usedFrom = NO, usedTo = NO;
+    const char *po = MCFIXPOSIXResolvedPathForAtSyscall(fromfd, oldpath, bo, &usedFrom);
+    const char *pn = MCFIXPOSIXResolvedPathForAtSyscall(tofd, newpath, bn, &usedTo);
+    if (po == NULL || pn == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (MCFIXDeleteGuardProtectsLiveRoot(po) || MCFIXDeleteGuardProtectsLiveRoot(pn)) {
+        MCFIXDiagLogPersistence("GUARD", "renameat", oldpath, po, "BLOCK", "live_root", 0, 0);
+        errno = 0;
+        return 0;
+    }
+    int useFromFd = (usedFrom || po != oldpath) ? AT_FDCWD : fromfd;
+    int useToFd = (usedTo || pn != newpath) ? AT_FDCWD : tofd;
+    int rc = mcfix_orig_renameat(useFromFd, po, useToFd, pn);
+    if (strstr(po, "minecraftWorlds") || strstr(pn, "minecraftWorlds") ||
+        strstr(po, "level.dat") || strstr(pn, "level.dat")) {
+        MCFIXDiagLogPersistence("POSIX", "renameat", oldpath, pn, rc == 0 ? "OK" : "ERR", po,
+                                rc, rc == 0 ? 0 : errno);
+    }
+    return rc;
 }
 
 int mcfix_posix_chmod(const char *path, mode_t mode) {
@@ -1031,6 +1087,7 @@ int mcfix_posix_remove(const char *path) {
         return rc;
     }
     if (MCFIXShouldBlockRemove(p)) {
+        MCFIXDiagLogPersistence("GUARD", "remove", path, p, "BLOCK", "should_block_remove", 0, 0);
         MCFIXLogOnce(MCFIXLogCatFSGuard, [NSString stringWithFormat:@"remove_blk_%s", p],
                      @"REMOVE BLOCKED %s", p);
         errno = 0;
@@ -1041,7 +1098,81 @@ int mcfix_posix_remove(const char *path) {
         strstr(p, ".ldb") || strstr(p, "LOCK")) {
         MCFIXLogRate(MCFIXLogCatFSGuard, @"remove_sample", 10.0, @"REMOVE %s", p);
     }
-    return mcfix_orig_remove(p);
+    int rmc = mcfix_orig_remove(p);
+    if (strstr(p, "minecraftWorlds") &&
+        (strstr(p, "level.dat") || strstr(p, "levelname") || strstr(p, "MANIFEST") || strstr(p, "CURRENT"))) {
+        MCFIXDiagLogPersistence("POSIX", "remove", path, p, "ALLOW", "permitted", rmc, rmc == 0 ? 0 : errno);
+    }
+    return rmc;
+}
+
+// NSFileManager removeItem calls removefile(), which does not go through
+// unlink or rmdir. Save & Quit uses that path, so the call-stack guard on
+// unlink never sees it. Same decision as remove/rmdir.
+int mcfix_posix_removefile(const char *path, struct stat *st, int flags) {
+    if (path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mcfix_orig_removefile == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (MCFIXBypassHooksActive()) {
+        return mcfix_orig_removefile(path, st, flags);
+    }
+    char buf[PATH_MAX];
+    const char *p = MCFIXPOSIXResolvedPathForSyscall(path, buf);
+    if (p == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (MCFIXDeleteGuardRefuseRemoval(p)) {
+        MCFIXDiagLogPersistence("GUARD", "removefile", path, p, "BLOCK", "refuse_removal", 0, 0);
+        errno = 0;
+        return 0;
+    }
+    int rfc = mcfix_orig_removefile(p, st, flags);
+    if (strstr(p, "minecraftWorlds")) {
+        MCFIXDiagLogPersistence("POSIX", "removefile", path, p, "ALLOW", "permitted", rfc, rfc == 0 ? 0 : errno);
+    }
+    return rfc;
+}
+
+int mcfix_posix_unlinkat(int fd, const char *path, int flag) {
+    if (path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mcfix_orig_unlinkat == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (MCFIXBypassHooksActive()) {
+        return mcfix_orig_unlinkat(fd, path, flag);
+    }
+    char buf[PATH_MAX];
+    BOOL usedAtJoin = NO;
+    const char *p = MCFIXPOSIXResolvedPathForAtSyscall(fd, path, buf, &usedAtJoin);
+    if (p == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    int directory = (flag & AT_REMOVEDIR) != 0;
+    int blocked = directory ? MCFIXShouldBlockRmdir(p) : MCFIXShouldBlockRemove(p);
+    if (blocked) {
+        MCFIXDiagLogPersistence("GUARD", directory ? "unlinkat_dir" : "unlinkat", path, p,
+                                "BLOCK", directory ? "should_block_rmdir" : "should_block_remove", 0, 0);
+        errno = 0;
+        return 0;
+    }
+    int targetFd = (usedAtJoin || p != path) ? AT_FDCWD : fd;
+    int rc = mcfix_orig_unlinkat(targetFd, p, flag);
+    if (strstr(p, "minecraftWorlds")) {
+        MCFIXDiagLogPersistence("POSIX", directory ? "unlinkat_dir" : "unlinkat", path, p,
+                                "ALLOW", "permitted", rc, rc == 0 ? 0 : errno);
+    }
+    return rc;
 }
 
 int mcfix_posix_statfs(const char *path, struct statfs *buf) {
@@ -1130,23 +1261,25 @@ int mcfix_posix_openat(int fd, const char *path, int oflag, ...) {
         return mcfix_orig_openat(fd, path, oflag);
     }
     char buf[PATH_MAX];
-    const char *p = MCFIXPOSIXResolvedPathForSyscall(path, buf);
+    BOOL usedAtJoin = NO;
+    const char *p = MCFIXPOSIXResolvedPathForAtSyscall(fd, path, buf, &usedAtJoin);
     if (p == NULL) {
         errno = EINVAL;
         return -1;
     }
+    int targetFd = (usedAtJoin || p != path) ? AT_FDCWD : fd;
     if (oflag & O_CREAT) {
-        int outfd = mcfix_orig_openat(fd, p, oflag, cmode);
+        int outfd = mcfix_orig_openat(targetFd, p, oflag, cmode);
         if (outfd == -1 && errno == ENOENT && (oflag & O_WRONLY || oflag & O_RDWR)) {
             NSString *ps = [NSString stringWithUTF8String:p];
             NSString *parent = [ps stringByDeletingLastPathComponent];
             const char *pdir = parent.fileSystemRepresentation;
             if (pdir && mcfix_orig_mkdir_p(pdir, (mode_t)0755) == 0) {
-                outfd = mcfix_orig_openat(fd, p, oflag, cmode);
+                outfd = mcfix_orig_openat(targetFd, p, oflag, cmode);
             }
         }
         return outfd;
     }
-    return mcfix_orig_openat(fd, p, oflag);
+    return mcfix_orig_openat(targetFd, p, oflag);
 }
 
